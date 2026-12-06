@@ -1,21 +1,28 @@
 namespace DocumentConverter.Converters
 {
 	using System;
-	using System.Collections.Generic;
+	using System.Globalization;
 	using System.IO;
 	using System.Linq;
-	using System.Text;
 	using System.Text.RegularExpressions;
 	using DocumentConverter.Abstractions;
+	using DocumentConverter.Helpers;
 	using DocumentConverter.Models;
+	using DocumentFormat.OpenXml;
+	using DocumentFormat.OpenXml.Packaging;
+	using DocumentFormat.OpenXml.Wordprocessing;
 	using HtmlAgilityPack;
-	using NPOI.XWPF.UserModel;
+	using A = DocumentFormat.OpenXml.Drawing;
+	using DW = DocumentFormat.OpenXml.Drawing.Wordprocessing;
+	using PIC = DocumentFormat.OpenXml.Drawing.Pictures;
 
 	/// <summary>
-	/// Converts HTML content back to Word document (.docx) format using NPOI.
+	/// Converts HTML content back to Word document (.docx) format using DocumentFormat.OpenXml.
 	/// </summary>
 	public class HtmlToDocxConverter : IHtmlToDocumentConverter
 	{
+		private uint _drawingIdCounter;
+
 		public Result<byte[]> Convert(string html)
 		{
 			if (string.IsNullOrEmpty(html))
@@ -25,18 +32,27 @@ namespace DocumentConverter.Converters
 
 			try
 			{
-				var doc = new XWPFDocument();
+				_drawingIdCounter = 1;
+
 				var htmlDoc = new HtmlDocument();
 				htmlDoc.LoadHtml(html);
 
-				var bodyNode = htmlDoc.DocumentNode.SelectSingleNode("//body") ?? htmlDoc.DocumentNode;
-
-				// Process elements starting from body or root
-				ProcessNodes(bodyNode.ChildNodes, doc, null);
-
 				using (var ms = new MemoryStream())
 				{
-					doc.Write(ms);
+					using (var doc = WordprocessingDocument.Create(ms, WordprocessingDocumentType.Document, true))
+					{
+						var mainPart = doc.AddMainDocumentPart();
+						mainPart.Document = new Document();
+						var body = mainPart.Document.AppendChild(new Body());
+
+						EnsureHeadingStyles(mainPart);
+
+						var bodyNode = htmlDoc.DocumentNode.SelectSingleNode("//body") ?? htmlDoc.DocumentNode;
+						ProcessNodes(bodyNode.ChildNodes, body, mainPart);
+
+						mainPart.Document.Save();
+					}
+
 					return Result<byte[]>.Success(ms.ToArray());
 				}
 			}
@@ -46,27 +62,60 @@ namespace DocumentConverter.Converters
 			}
 		}
 
-		private void ProcessNodes(HtmlNodeCollection nodes, XWPFDocument doc, XWPFTable tableContext)
+		private static void EnsureHeadingStyles(MainDocumentPart mainPart)
+		{
+			var stylesPart = mainPart.AddNewPart<StyleDefinitionsPart>();
+			var styles = new Styles();
+
+			int[] headingHalfPointSizes = { 40, 32, 28, 24, 22, 20 };
+			for (int level = 1; level <= 6; level++)
+			{
+				var style = new Style
+				{
+					Type = StyleValues.Paragraph,
+					StyleId = $"Heading{level}"
+				};
+				style.Append(new StyleName { Val = $"heading {level}" });
+				style.Append(new StyleRunProperties(
+					new Bold(),
+					new FontSize { Val = headingHalfPointSizes[level - 1].ToString(CultureInfo.InvariantCulture) }
+				));
+				styles.Append(style);
+			}
+
+			stylesPart.Styles = styles;
+			stylesPart.Styles.Save();
+		}
+
+		private void ProcessNodes(HtmlNodeCollection nodes, OpenXmlCompositeElement container, MainDocumentPart mainPart)
 		{
 			if (nodes == null) return;
 
 			foreach (var node in nodes)
 			{
+				if (node.NodeType == HtmlNodeType.Comment)
+				{
+					continue;
+				}
+
 				if (node.NodeType == HtmlNodeType.Text)
 				{
-					string text = node.InnerText?.Trim();
+					string text = HtmlEntity.DeEntitize(node.InnerText)?.Trim();
 					if (string.IsNullOrEmpty(text)) continue;
 
-					// Write orphaned text to a default paragraph
-					var p = doc.CreateParagraph();
-					var run = p.CreateRun();
-					run.SetText(text);
+					var p = container.AppendChild(new Paragraph());
+					var run = p.AppendChild(new Run());
+					run.AppendChild(new Text(text) { Space = SpaceProcessingModeValues.Preserve });
 					continue;
 				}
 
 				string tagName = node.Name.ToLowerInvariant();
 				switch (tagName)
 				{
+					case "head":
+					case "style":
+					case "script":
+						break;
 					case "p":
 					case "h1":
 					case "h2":
@@ -76,80 +125,70 @@ namespace DocumentConverter.Converters
 					case "h6":
 					case "div":
 						{
-							var p = doc.CreateParagraph();
+							var p = container.AppendChild(new Paragraph());
 							ApplyParagraphStyles(node, p);
-							if (tagName.StartsWith("h"))
+							if (tagName.Length == 2 && tagName[0] == 'h' && char.IsDigit(tagName[1]))
 							{
-								p.Style = "Heading" + tagName.Substring(1);
+								EnsureParagraphProperties(p).ParagraphStyleId = new ParagraphStyleId { Val = "Heading" + tagName.Substring(1) };
 							}
-							ProcessInlineNodes(node.ChildNodes, p, doc);
+							ProcessInlineNodes(node.ChildNodes, p, mainPart);
 							break;
 						}
 					case "ul":
 					case "ol":
 						{
-							ProcessList(node, doc, tagName == "ol");
+							ProcessList(node, container, mainPart, tagName == "ol");
 							break;
 						}
 					case "table":
 						{
-							ProcessTable(node, doc);
+							ProcessTable(node, container, mainPart);
 							break;
 						}
 					case "img":
 						{
-							var p = doc.CreateParagraph();
-							ProcessImageNode(node, p, doc);
+							var p = container.AppendChild(new Paragraph());
+							ProcessImageNode(node, p, mainPart);
 							break;
 						}
 					case "br":
 						{
-							// Orphaned br, create a spacing/empty paragraph
-							doc.CreateParagraph();
+							container.AppendChild(new Paragraph());
 							break;
 						}
 					default:
-						// If we encounter standard formatting or unknown tags at block level, wrap them in a paragraph
 						if (IsInlineElement(node))
 						{
-							var p = doc.CreateParagraph();
-							ProcessInlineNode(node, p, doc, new TextStyle());
+							var p = container.AppendChild(new Paragraph());
+							ProcessInlineNode(node, p, mainPart, new TextStyle());
 						}
 						else
 						{
-							// Recursively process children
-							ProcessNodes(node.ChildNodes, doc, tableContext);
+							ProcessNodes(node.ChildNodes, container, mainPart);
 						}
 						break;
 				}
 			}
 		}
 
-		private void ProcessList(HtmlNode listNode, XWPFDocument doc, bool isOrdered)
+		private void ProcessList(HtmlNode listNode, OpenXmlCompositeElement container, MainDocumentPart mainPart, bool isOrdered)
 		{
 			int index = 1;
 			foreach (var li in listNode.SelectNodes(".//li") ?? Enumerable.Empty<HtmlNode>())
 			{
-				var p = doc.CreateParagraph();
-				var run = p.CreateRun();
-				if (isOrdered)
-				{
-					run.SetText($"{index++}. ");
-				}
-				else
-				{
-					run.SetText("• ");
-				}
-				ProcessInlineNodes(li.ChildNodes, p, doc);
+				var p = container.AppendChild(new Paragraph());
+				var run = p.AppendChild(new Run());
+				string prefix = isOrdered ? $"{index++}. " : "• ";
+				run.AppendChild(new Text(prefix) { Space = SpaceProcessingModeValues.Preserve });
+				ProcessInlineNodes(li.ChildNodes, p, mainPart);
 			}
 		}
 
-		private void ProcessTable(HtmlNode tableNode, XWPFDocument doc)
+		private void ProcessTable(HtmlNode tableNode, OpenXmlCompositeElement container, MainDocumentPart mainPart)
 		{
 			var rows = tableNode.SelectNodes(".//tr");
 			if (rows == null || rows.Count == 0) return;
 
-			// We need to determine the maximum number of columns across all rows to initialize the table correctly
 			int maxCols = 0;
 			foreach (var row in rows)
 			{
@@ -159,7 +198,7 @@ namespace DocumentConverter.Converters
 					int colCount = 0;
 					foreach (var cell in cells)
 					{
-						int colspan = cell.GetAttributeValue("colspan", 1);
+						int colspan = Math.Max(1, cell.GetAttributeValue("colspan", 1));
 						colCount += colspan;
 					}
 					maxCols = Math.Max(maxCols, colCount);
@@ -168,112 +207,111 @@ namespace DocumentConverter.Converters
 
 			if (maxCols == 0) maxCols = 1;
 
-			var xwpfTable = doc.CreateTable(rows.Count, maxCols);
+			var table = new Table();
+			var tblPr = new TableProperties(
+				new TableWidth { Type = TableWidthUnitValues.Pct, Width = "5000" },
+				new TableBorders(
+					new TopBorder { Val = BorderValues.Single, Size = 4, Color = "CBD5E1" },
+					new LeftBorder { Val = BorderValues.Single, Size = 4, Color = "CBD5E1" },
+					new BottomBorder { Val = BorderValues.Single, Size = 4, Color = "CBD5E1" },
+					new RightBorder { Val = BorderValues.Single, Size = 4, Color = "CBD5E1" },
+					new InsideHorizontalBorder { Val = BorderValues.Single, Size = 4, Color = "CBD5E1" },
+					new InsideVerticalBorder { Val = BorderValues.Single, Size = 4, Color = "CBD5E1" }
+				)
+			);
+			table.AppendChild(tblPr);
 
-			for (int rowIndex = 0; rowIndex < rows.Count; rowIndex++)
+			var grid = new TableGrid();
+			for (int c = 0; c < maxCols; c++)
 			{
-				var rowNode = rows[rowIndex];
-				var xwpfRow = xwpfTable.GetRow(rowIndex);
+				grid.AppendChild(new GridColumn());
+			}
+			table.AppendChild(grid);
+
+			foreach (var rowNode in rows)
+			{
 				var cellNodes = rowNode.SelectNodes("th|td");
 				if (cellNodes == null) continue;
 
-				int cellColIndex = 0;
+				var tableRow = new TableRow();
+
 				foreach (var cellNode in cellNodes)
 				{
-					int colspan = cellNode.GetAttributeValue("colspan", 1);
+					int colspan = Math.Max(1, cellNode.GetAttributeValue("colspan", 1));
+					var tableCell = new TableCell();
+					var tcPr = new TableCellProperties();
 
-					if (cellColIndex < xwpfRow.GetTableCells().Count)
+					if (colspan > 1)
 					{
-						var xwpfCell = xwpfRow.GetCell(cellColIndex);
-						if (xwpfCell == null)
-						{
-							xwpfCell = xwpfRow.CreateCell();
-						}
-
-						// Apply gridSpan for colspan
-						if (colspan > 1)
-						{
-							var tcPr = xwpfCell.GetCTTc().tcPr ?? xwpfCell.GetCTTc().AddNewTcPr();
-							var gridSpan = new NPOI.OpenXmlFormats.Wordprocessing.CT_DecimalNumber();
-							gridSpan.val = colspan.ToString();
-							tcPr.gridSpan = gridSpan;
-
-							// Remove C - 1 cells from the end
-							for (int i = 0; i < colspan - 1; i++)
-							{
-								if (xwpfRow.GetTableCells().Count > cellColIndex + 1)
-								{
-									xwpfRow.RemoveCell(xwpfRow.GetTableCells().Count - 1);
-								}
-							}
-						}
-
-						// Apply styling (e.g. bold header th)
-						bool isHeader = cellNode.Name.ToLowerInvariant() == "th";
-
-						// Cell text and paragraphs
-						var p = xwpfCell.Paragraphs.FirstOrDefault() ?? xwpfCell.AddParagraph();
-						var style = new TextStyle { IsBold = isHeader };
-
-						// Parse cell style attribute
-						var styleAttr = cellNode.GetAttributeValue("style", "");
-						if (!string.IsNullOrEmpty(styleAttr))
-						{
-							if (styleAttr.Contains("font-weight: bold") || styleAttr.Contains("font-weight:700"))
-							{
-								style.IsBold = true;
-							}
-							if (styleAttr.Contains("font-style: italic"))
-							{
-								style.IsItalic = true;
-							}
-						}
-
-						// Process contents inside cell
-						if (cellNode.HasChildNodes)
-						{
-							ProcessInlineNodes(cellNode.ChildNodes, p, doc, style);
-						}
-						else
-						{
-							var run = p.CreateRun();
-							run.SetText(cellNode.InnerText);
-							if (style.IsBold) run.IsBold = true;
-						}
-
-						cellColIndex++;
+						tcPr.AppendChild(new GridSpan { Val = colspan });
 					}
+
+					string styleAttr = cellNode.GetAttributeValue("style", "");
+					string bgHex = ExtractHexColor(styleAttr, @"background(-color)?\s*:\s*(?<val>[^;]+)");
+					if (!string.IsNullOrEmpty(bgHex))
+					{
+						tcPr.AppendChild(new Shading { Val = ShadingPatternValues.Clear, Color = "auto", Fill = bgHex });
+					}
+
+					tableCell.AppendChild(tcPr);
+
+					bool isHeader = cellNode.Name.Equals("th", StringComparison.OrdinalIgnoreCase);
+					var p = tableCell.AppendChild(new Paragraph());
+					ApplyParagraphStyles(cellNode, p);
+
+					var style = new TextStyle { IsBold = isHeader };
+					ParseInlineStyle(styleAttr, style);
+
+					if (cellNode.HasChildNodes)
+					{
+						ProcessInlineNodes(cellNode.ChildNodes, p, mainPart, style);
+					}
+					else
+					{
+						string text = HtmlEntity.DeEntitize(cellNode.InnerText);
+						if (!string.IsNullOrEmpty(text))
+						{
+							var run = p.AppendChild(new Run());
+							ApplyTextStyleToRun(run, style);
+							run.AppendChild(new Text(text) { Space = SpaceProcessingModeValues.Preserve });
+						}
+					}
+
+					tableRow.AppendChild(tableCell);
 				}
 
-				// Remove any remaining extra cells in this row
-				while (xwpfRow.GetTableCells().Count > cellColIndex)
-				{
-					xwpfRow.RemoveCell(xwpfRow.GetTableCells().Count - 1);
-				}
+				table.AppendChild(tableRow);
 			}
+
+			container.AppendChild(table);
 		}
 
-		private void ProcessInlineNodes(HtmlNodeCollection nodes, XWPFParagraph p, XWPFDocument doc, TextStyle inheritedStyle = null)
+		private void ProcessInlineNodes(HtmlNodeCollection nodes, Paragraph p, MainDocumentPart mainPart, TextStyle inheritedStyle = null)
 		{
 			if (nodes == null) return;
 			var style = inheritedStyle ?? new TextStyle();
 
 			foreach (var node in nodes)
 			{
-				ProcessInlineNode(node, p, doc, style);
+				ProcessInlineNode(node, p, mainPart, style);
 			}
 		}
 
-		private void ProcessInlineNode(HtmlNode node, XWPFParagraph p, XWPFDocument doc, TextStyle currentStyle)
+		private void ProcessInlineNode(HtmlNode node, Paragraph p, MainDocumentPart mainPart, TextStyle currentStyle)
 		{
+			if (node.NodeType == HtmlNodeType.Comment)
+			{
+				return;
+			}
+
 			if (node.NodeType == HtmlNodeType.Text)
 			{
-				string text = node.InnerText;
+				string text = HtmlEntity.DeEntitize(node.InnerText);
 				if (string.IsNullOrEmpty(text)) return;
 
-				var run = p.CreateRun();
-				run.SetText(text);
+				var run = p.AppendChild(new Run());
 				ApplyTextStyleToRun(run, currentStyle);
+				run.AppendChild(new Text(text) { Space = SpaceProcessingModeValues.Preserve });
 				return;
 			}
 
@@ -285,7 +323,7 @@ namespace DocumentConverter.Converters
 					{
 						var nextStyle = currentStyle.Clone();
 						nextStyle.IsBold = true;
-						ProcessInlineNodes(node.ChildNodes, p, doc, nextStyle);
+						ProcessInlineNodes(node.ChildNodes, p, mainPart, nextStyle);
 						break;
 					}
 				case "em":
@@ -293,54 +331,63 @@ namespace DocumentConverter.Converters
 					{
 						var nextStyle = currentStyle.Clone();
 						nextStyle.IsItalic = true;
-						ProcessInlineNodes(node.ChildNodes, p, doc, nextStyle);
+						ProcessInlineNodes(node.ChildNodes, p, mainPart, nextStyle);
 						break;
 					}
 				case "u":
 					{
 						var nextStyle = currentStyle.Clone();
 						nextStyle.IsUnderline = true;
-						ProcessInlineNodes(node.ChildNodes, p, doc, nextStyle);
+						ProcessInlineNodes(node.ChildNodes, p, mainPart, nextStyle);
+						break;
+					}
+				case "del":
+				case "s":
+				case "strike":
+					{
+						var nextStyle = currentStyle.Clone();
+						nextStyle.IsStrikeThrough = true;
+						ProcessInlineNodes(node.ChildNodes, p, mainPart, nextStyle);
 						break;
 					}
 				case "span":
 					{
 						var nextStyle = currentStyle.Clone();
 						ParseInlineStyle(node.GetAttributeValue("style", ""), nextStyle);
-						ProcessInlineNodes(node.ChildNodes, p, doc, nextStyle);
+						ProcessInlineNodes(node.ChildNodes, p, mainPart, nextStyle);
 						break;
 					}
 				case "br":
 					{
-						p.CreateRun().AddCarriageReturn();
+						var run = p.AppendChild(new Run());
+						run.AppendChild(new Break());
 						break;
 					}
 				case "img":
 					{
-						ProcessImageNode(node, p, doc);
+						ProcessImageNode(node, p, mainPart);
 						break;
 					}
 				default:
-					// Treat any other tag as transparent container and process its children
-					ProcessInlineNodes(node.ChildNodes, p, doc, currentStyle);
+					ProcessInlineNodes(node.ChildNodes, p, mainPart, currentStyle);
 					break;
 			}
 		}
 
-		private void ProcessImageNode(HtmlNode node, XWPFParagraph p, XWPFDocument doc)
+		private void ProcessImageNode(HtmlNode node, Paragraph p, MainDocumentPart mainPart)
 		{
 			string src = node.GetAttributeValue("src", "");
 			if (string.IsNullOrEmpty(src)) return;
 
 			try
 			{
-				byte[] imageBytes = DocumentConverter.Helpers.ImageHelper.GetImageBytes(src);
-				if (imageBytes != null)
+				byte[] imageBytes = ImageHelper.GetImageBytes(src);
+				if (imageBytes != null && imageBytes.Length > 0)
 				{
 					string extension = "png";
 					if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
 					{
-						var match = Regex.Match(src, @"data:image/(?<ext>[^;]+);base64,(?<data>.+)");
+						var match = Regex.Match(src, @"data:image/(?<ext>[^;]+);base64,(?<data>.+)", RegexOptions.IgnoreCase);
 						if (match.Success)
 						{
 							extension = match.Groups["ext"].Value;
@@ -356,152 +403,239 @@ namespace DocumentConverter.Converters
 						}
 					}
 
-					int pictureType = MapExtensionToPictureType(extension);
-					var run = p.CreateRun();
+					var partType = MapExtensionToPartType(extension);
+					var imagePart = mainPart.AddImagePart(partType);
+					using (var imgStream = new MemoryStream(imageBytes))
+					{
+						imagePart.FeedData(imgStream);
+					}
+					string relId = mainPart.GetIdOfPart(imagePart);
 
 					// Default width and height (EMU: English Metric Unit. 1 pixel = 9525 EMU)
 					int widthPx = node.GetAttributeValue("width", 300);
 					int heightPx = node.GetAttributeValue("height", 200);
 
-					// Try to parse from inline style if present
 					string styleAttr = node.GetAttributeValue("style", "");
 					if (!string.IsNullOrEmpty(styleAttr))
 					{
-						var wMatch = Regex.Match(styleAttr, @"width\s*:\s*(?<val>\d+)px");
+						var wMatch = Regex.Match(styleAttr, @"width\s*:\s*(?<val>\d+)px", RegexOptions.IgnoreCase);
 						if (wMatch.Success) int.TryParse(wMatch.Groups["val"].Value, out widthPx);
 
-						var hMatch = Regex.Match(styleAttr, @"height\s*:\s*(?<val>\d+)px");
+						var hMatch = Regex.Match(styleAttr, @"height\s*:\s*(?<val>\d+)px", RegexOptions.IgnoreCase);
 						if (hMatch.Success) int.TryParse(hMatch.Groups["val"].Value, out heightPx);
 					}
 
-					// Let's fallback to reading image metadata if System.Drawing is available and widthPx/heightPx are defaults
 					if (widthPx == 300 && heightPx == 200)
 					{
-						if (DocumentConverter.Helpers.ImageHelper.TryGetImageDimensions(imageBytes, out int w, out int h))
+						if (ImageHelper.TryGetImageDimensions(imageBytes, out int w, out int h))
 						{
 							widthPx = w;
 							heightPx = h;
 						}
 					}
 
-					int widthEmu = widthPx * 9525;
-					int heightEmu = heightPx * 9525;
+					long widthEmu = Math.Max(1, widthPx) * 9525L;
+					long heightEmu = Math.Max(1, heightPx) * 9525L;
 
-					using (var imgStream = new MemoryStream(imageBytes))
-					{
-						run.AddPicture(imgStream, pictureType, $"image.{extension}", widthEmu, heightEmu);
-					}
+					uint id = _drawingIdCounter++;
+					var drawing = CreateDrawingElement(relId, $"image_{id}.{extension}", id, widthEmu, heightEmu);
+
+					var run = p.AppendChild(new Run());
+					run.AppendChild(drawing);
 				}
 			}
 			catch (Exception ex)
 			{
-				// Keep converting, just add a fallback warning text in the document
-				var run = p.CreateRun();
-				run.SetText($"[Error loading image: {ex.Message}]");
-				run.IsItalic = true;
+				var run = p.AppendChild(new Run());
+				run.RunProperties = new RunProperties(new Italic());
+				run.AppendChild(new Text($"[Error loading image: {ex.Message}]") { Space = SpaceProcessingModeValues.Preserve });
 			}
 		}
 
-		private static int MapExtensionToPictureType(string ext)
+		private static Drawing CreateDrawingElement(string relationshipId, string imageName, uint id, long widthEmu, long heightEmu)
 		{
-			ext = ext.ToLowerInvariant();
-			switch (ext)
+			return new Drawing(
+				new DW.Inline(
+					new DW.Extent { Cx = widthEmu, Cy = heightEmu },
+					new DW.EffectExtent { LeftEdge = 0L, TopEdge = 0L, RightEdge = 0L, BottomEdge = 0L },
+					new DW.DocProperties { Id = id, Name = imageName },
+					new DW.NonVisualGraphicFrameDrawingProperties(new A.GraphicFrameLocks { NoChangeAspect = true }),
+					new A.Graphic(
+						new A.GraphicData(
+							new PIC.Picture(
+								new PIC.NonVisualPictureProperties(
+									new PIC.NonVisualDrawingProperties { Id = id, Name = imageName },
+									new PIC.NonVisualPictureDrawingProperties()
+								),
+								new PIC.BlipFill(
+									new A.Blip { Embed = relationshipId },
+									new A.Stretch(new A.FillRectangle())
+								),
+								new PIC.ShapeProperties(
+									new A.Transform2D(
+										new A.Offset { X = 0L, Y = 0L },
+										new A.Extents { Cx = widthEmu, Cy = heightEmu }
+									),
+									new A.PresetGeometry(new A.AdjustValueList()) { Preset = A.ShapeTypeValues.Rectangle }
+								)
+							)
+						)
+						{ Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" }
+					)
+				)
+				{
+					DistanceFromTop = 0U,
+					DistanceFromBottom = 0U,
+					DistanceFromLeft = 0U,
+					DistanceFromRight = 0U
+				}
+			);
+		}
+
+		private static PartTypeInfo MapExtensionToPartType(string ext)
+		{
+			switch ((ext ?? "png").ToLowerInvariant())
 			{
 				case "jpeg":
 				case "jpg":
-					return (int)NPOI.XWPF.UserModel.PictureType.JPEG;
+					return ImagePartType.Jpeg;
 				case "gif":
-					return (int)NPOI.XWPF.UserModel.PictureType.GIF;
+					return ImagePartType.Gif;
 				case "tiff":
 				case "tif":
-					return (int)NPOI.XWPF.UserModel.PictureType.TIFF;
+					return ImagePartType.Tiff;
 				case "bmp":
-					return (int)NPOI.XWPF.UserModel.PictureType.BMP;
+					return ImagePartType.Bmp;
 				default:
-					return (int)NPOI.XWPF.UserModel.PictureType.PNG;
+					return ImagePartType.Png;
 			}
 		}
 
-		private bool IsInlineElement(HtmlNode node)
+		private static bool IsInlineElement(HtmlNode node)
 		{
 			string name = node.Name.ToLowerInvariant();
-			return name == "span" || name == "strong" || name == "b" || name == "em" || name == "i" || name == "u" || name == "a" || name == "br" || name == "font";
+			return name == "span" || name == "strong" || name == "b" || name == "em" || name == "i" || name == "u" || name == "a" || name == "br" || name == "font" || name == "del" || name == "s";
 		}
 
-		private void ApplyParagraphStyles(HtmlNode node, XWPFParagraph p)
+		private static ParagraphProperties EnsureParagraphProperties(Paragraph p)
+		{
+			if (p.ParagraphProperties == null)
+			{
+				p.PrependChild(new ParagraphProperties());
+			}
+			return p.ParagraphProperties;
+		}
+
+		private static void ApplyParagraphStyles(HtmlNode node, Paragraph p)
 		{
 			string style = node.GetAttributeValue("style", "");
 			if (string.IsNullOrEmpty(style)) return;
 
-			if (style.Contains("text-align: center") || style.Contains("text-align:center"))
+			if (style.IndexOf("text-align: center", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				style.IndexOf("text-align:center", StringComparison.OrdinalIgnoreCase) >= 0)
 			{
-				p.Alignment = ParagraphAlignment.CENTER;
+				EnsureParagraphProperties(p).Justification = new Justification { Val = JustificationValues.Center };
 			}
-			else if (style.Contains("text-align: right") || style.Contains("text-align:right"))
+			else if (style.IndexOf("text-align: right", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					 style.IndexOf("text-align:right", StringComparison.OrdinalIgnoreCase) >= 0)
 			{
-				p.Alignment = ParagraphAlignment.RIGHT;
+				EnsureParagraphProperties(p).Justification = new Justification { Val = JustificationValues.Right };
 			}
-			else if (style.Contains("text-align: justify") || style.Contains("text-align:justify"))
+			else if (style.IndexOf("text-align: justify", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					 style.IndexOf("text-align:justify", StringComparison.OrdinalIgnoreCase) >= 0)
 			{
-				p.Alignment = ParagraphAlignment.DISTRIBUTE;
+				EnsureParagraphProperties(p).Justification = new Justification { Val = JustificationValues.Both };
 			}
 		}
 
-		private void ParseInlineStyle(string styleAttr, TextStyle style)
+		private static void ParseInlineStyle(string styleAttr, TextStyle style)
 		{
 			if (string.IsNullOrEmpty(styleAttr)) return;
 
-			if (styleAttr.Contains("font-weight: bold") || styleAttr.Contains("font-weight:bold") || styleAttr.Contains("font-weight: 700") || styleAttr.Contains("font-weight:700"))
+			if (styleAttr.IndexOf("font-weight: bold", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				styleAttr.IndexOf("font-weight:bold", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				styleAttr.IndexOf("font-weight: 700", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				styleAttr.IndexOf("font-weight:700", StringComparison.OrdinalIgnoreCase) >= 0)
 			{
 				style.IsBold = true;
 			}
-			if (styleAttr.Contains("font-style: italic") || styleAttr.Contains("font-style:italic"))
+			if (styleAttr.IndexOf("font-style: italic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				styleAttr.IndexOf("font-style:italic", StringComparison.OrdinalIgnoreCase) >= 0)
 			{
 				style.IsItalic = true;
 			}
-			if (styleAttr.Contains("text-decoration: underline") || styleAttr.Contains("text-decoration:underline"))
+			if (styleAttr.IndexOf("text-decoration: underline", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				styleAttr.IndexOf("text-decoration:underline", StringComparison.OrdinalIgnoreCase) >= 0)
 			{
 				style.IsUnderline = true;
 			}
 
-			// Color parsing (e.g. color: #ff0000 or color: red)
-			var colorMatch = Regex.Match(styleAttr, @"color\s*:\s*(?<val>[^;]+)");
-			if (colorMatch.Success)
+			string colorHex = ExtractHexColor(styleAttr, @"(?<!background-)color\s*:\s*(?<val>[^;]+)");
+			if (!string.IsNullOrEmpty(colorHex))
 			{
-				string colorVal = colorMatch.Groups["val"].Value.Trim().Replace("#", "");
-				// Word expects hex color code without #
-				if (colorVal.Length == 6 || colorVal.Length == 3)
-				{
-					style.ColorHex = colorVal;
-				}
+				style.ColorHex = colorHex;
 			}
 
-			// Font size parsing (e.g. font-size: 14px or font-size: 12pt)
-			var sizeMatch = Regex.Match(styleAttr, @"font-size\s*:\s*(?<val>\d+)(?<unit>px|pt)");
+			var sizeMatch = Regex.Match(styleAttr, @"font-size\s*:\s*(?<val>\d+(?:\.\d+)?)(?<unit>px|pt)", RegexOptions.IgnoreCase);
 			if (sizeMatch.Success)
 			{
-				if (double.TryParse(sizeMatch.Groups["val"].Value, out double size))
+				if (double.TryParse(sizeMatch.Groups["val"].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out double size))
 				{
-					if (sizeMatch.Groups["unit"].Value == "px")
-					{
-						// convert px to pt approximately
-						style.FontSize = size * 0.75;
-					}
-					else
-					{
-						style.FontSize = size;
-					}
+					style.FontSize = sizeMatch.Groups["unit"].Value.Equals("px", StringComparison.OrdinalIgnoreCase)
+						? size * 0.75
+						: size;
 				}
 			}
 		}
 
-		private void ApplyTextStyleToRun(XWPFRun run, TextStyle style)
+		private static string ExtractHexColor(string styleAttr, string pattern)
 		{
-			if (style.IsBold) run.IsBold = true;
-			if (style.IsItalic) run.IsItalic = true;
-			if (style.IsUnderline) run.SetUnderline(UnderlinePatterns.Single);
-			if (!string.IsNullOrEmpty(style.ColorHex)) run.SetColor(style.ColorHex);
-			if (style.FontSize > 0) run.FontSize = (int)Math.Round(style.FontSize);
+			if (string.IsNullOrEmpty(styleAttr)) return null;
+			var match = Regex.Match(styleAttr, pattern, RegexOptions.IgnoreCase);
+			if (!match.Success) return null;
+
+			string val = match.Groups["val"].Value.Trim();
+			if (val.StartsWith("#"))
+			{
+				val = val.Substring(1);
+			}
+
+			if (val.Length == 3 && val.All(IsHexDigit))
+			{
+				return new string(new[] { val[0], val[0], val[1], val[1], val[2], val[2] }).ToUpperInvariant();
+			}
+
+			if (val.Length == 6 && val.All(IsHexDigit))
+			{
+				return val.ToUpperInvariant();
+			}
+
+			return null;
+		}
+
+		private static bool IsHexDigit(char c)
+		{
+			return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+		}
+
+		private static void ApplyTextStyleToRun(Run run, TextStyle style)
+		{
+			if (!style.HasAnyStyle) return;
+
+			var rPr = new RunProperties();
+			if (style.IsBold) rPr.AppendChild(new Bold());
+			if (style.IsItalic) rPr.AppendChild(new Italic());
+			if (style.IsUnderline) rPr.AppendChild(new Underline { Val = UnderlineValues.Single });
+			if (style.IsStrikeThrough) rPr.AppendChild(new Strike());
+			if (!string.IsNullOrEmpty(style.ColorHex)) rPr.AppendChild(new Color { Val = style.ColorHex });
+			if (style.FontSize > 0)
+			{
+				int halfPoints = (int)Math.Round(style.FontSize * 2.0);
+				string val = halfPoints.ToString(CultureInfo.InvariantCulture);
+				rPr.AppendChild(new FontSize { Val = val });
+				rPr.AppendChild(new FontSizeComplexScript { Val = val });
+			}
+			run.PrependChild(rPr);
 		}
 
 		private class TextStyle
@@ -509,8 +643,12 @@ namespace DocumentConverter.Converters
 			public bool IsBold { get; set; }
 			public bool IsItalic { get; set; }
 			public bool IsUnderline { get; set; }
+			public bool IsStrikeThrough { get; set; }
 			public string ColorHex { get; set; }
 			public double FontSize { get; set; }
+
+			public bool HasAnyStyle =>
+				IsBold || IsItalic || IsUnderline || IsStrikeThrough || !string.IsNullOrEmpty(ColorHex) || FontSize > 0;
 
 			public TextStyle Clone()
 			{
@@ -519,6 +657,7 @@ namespace DocumentConverter.Converters
 					IsBold = this.IsBold,
 					IsItalic = this.IsItalic,
 					IsUnderline = this.IsUnderline,
+					IsStrikeThrough = this.IsStrikeThrough,
 					ColorHex = this.ColorHex,
 					FontSize = this.FontSize
 				};

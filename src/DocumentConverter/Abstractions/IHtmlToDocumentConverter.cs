@@ -11,7 +11,7 @@ namespace DocumentConverter.Abstractions
 		/// Converts the given HTML string to a byte array representation of the target document.
 		/// </summary>
 		/// <param name="html">The HTML string content.</param>
-		/// <returns>A <see cref="Result{Byte[]}"/> containing the output bytes on success, or an error message on failure.</returns>
+		/// <returns>A <see cref="Result{T}"/> containing the output bytes on success, or an error message on failure.</returns>
 		Result<byte[]> Convert(string html);
 	}
 }

@@ -2,7 +2,24 @@ namespace DocumentConverter.Tests
 {
 	using System;
 	using System.IO;
+	using System.Linq;
+	using System.Text;
+	using DocumentFormat.OpenXml;
+	using DocumentFormat.OpenXml.Packaging;
+	using DocumentFormat.OpenXml.Spreadsheet;
+	using DocumentFormat.OpenXml.Validation;
+	using DocumentFormat.OpenXml.Wordprocessing;
 	using Xunit;
+	using WpParagraph = DocumentFormat.OpenXml.Wordprocessing.Paragraph;
+	using WpParagraphProperties = DocumentFormat.OpenXml.Wordprocessing.ParagraphProperties;
+	using WpRun = DocumentFormat.OpenXml.Wordprocessing.Run;
+	using WpRunProperties = DocumentFormat.OpenXml.Wordprocessing.RunProperties;
+	using WpTable = DocumentFormat.OpenXml.Wordprocessing.Table;
+	using WpTableCell = DocumentFormat.OpenXml.Wordprocessing.TableCell;
+	using WpTableRow = DocumentFormat.OpenXml.Wordprocessing.TableRow;
+	using WpText = DocumentFormat.OpenXml.Wordprocessing.Text;
+	using WpBold = DocumentFormat.OpenXml.Wordprocessing.Bold;
+	using WpFontSize = DocumentFormat.OpenXml.Wordprocessing.FontSize;
 
 	public class NonClosingMemoryStream : MemoryStream
 	{
@@ -26,7 +43,7 @@ namespace DocumentConverter.Tests
 	{
 		private string GetWorkspaceRoot()
 		{
-			string root = AppDomain.CurrentDomain.BaseDirectory;
+			string? root = AppDomain.CurrentDomain.BaseDirectory;
 			while (!string.IsNullOrEmpty(root))
 			{
 				if (File.Exists(Path.Combine(root, "DocumentConverter.slnx")))
@@ -111,7 +128,6 @@ namespace DocumentConverter.Tests
 			}
 		}
 
-
 		[Fact]
 		public void TestConvertXlsToHtml()
 		{
@@ -135,24 +151,38 @@ namespace DocumentConverter.Tests
 		[Fact]
 		public void TestConvertDocxToHtml()
 		{
-			var doc = new NPOI.XWPF.UserModel.XWPFDocument();
-			var p1 = doc.CreateParagraph();
-			p1.Alignment = NPOI.XWPF.UserModel.ParagraphAlignment.CENTER;
-			var r1 = p1.CreateRun();
-			r1.SetText("Hello World from DOCX");
-			r1.IsBold = true;
-			r1.FontSize = 14;
-
-			var table = doc.CreateTable(2, 2);
-			table.GetRow(0).GetCell(0).SetText("Cell 1-1");
-			table.GetRow(0).GetCell(1).SetText("Cell 1-2");
-			table.GetRow(1).GetCell(0).SetText("Cell 2-1");
-			table.GetRow(1).GetCell(1).SetText("Cell 2-2");
-
 			var ms = new NonClosingMemoryStream();
 			try
 			{
-				doc.Write(ms);
+				using (var doc = WordprocessingDocument.Create(ms, WordprocessingDocumentType.Document, true))
+				{
+					var mainPart = doc.AddMainDocumentPart();
+					mainPart.Document = new Document(new Body());
+					var body = mainPart.Document.Body!;
+
+					var p1 = new WpParagraph(
+						new WpParagraphProperties(new Justification { Val = JustificationValues.Center }),
+						new WpRun(
+							new WpRunProperties(new WpBold(), new WpFontSize { Val = "28" }),
+							new WpText("Hello World from DOCX")
+						)
+					);
+					body.AppendChild(p1);
+
+					var table = new WpTable(
+						new WpTableRow(
+							new WpTableCell(new WpParagraph(new WpRun(new WpText("Cell 1-1")))),
+							new WpTableCell(new WpParagraph(new WpRun(new WpText("Cell 1-2"))))
+						),
+						new WpTableRow(
+							new WpTableCell(new WpParagraph(new WpRun(new WpText("Cell 2-1")))),
+							new WpTableCell(new WpParagraph(new WpRun(new WpText("Cell 2-2"))))
+						)
+					);
+					body.AppendChild(table);
+					mainPart.Document.Save();
+				}
+
 				ms.Position = 0;
 
 				var service = new DocumentConverterService();
@@ -172,24 +202,31 @@ namespace DocumentConverter.Tests
 		[Fact]
 		public void TestConvertDocxToHtmlWithHeaderFooter()
 		{
-			var doc = new NPOI.XWPF.UserModel.XWPFDocument();
-
-			// Create header/footer policy
-			var policy = doc.CreateHeaderFooterPolicy();
-			var header = policy.CreateHeader(NPOI.XWPF.Model.XWPFHeaderFooterPolicy.DEFAULT);
-			header.CreateParagraph().CreateRun().SetText("Header Content");
-
-			// Create footer
-			var footer = policy.CreateFooter(NPOI.XWPF.Model.XWPFHeaderFooterPolicy.DEFAULT);
-			footer.CreateParagraph().CreateRun().SetText("Footer Content");
-
-			var p1 = doc.CreateParagraph();
-			p1.CreateRun().SetText("Body Content");
-
 			var ms = new NonClosingMemoryStream();
 			try
 			{
-				doc.Write(ms);
+				using (var doc = WordprocessingDocument.Create(ms, WordprocessingDocumentType.Document, true))
+				{
+					var mainPart = doc.AddMainDocumentPart();
+					mainPart.Document = new Document(new Body());
+					var body = mainPart.Document.Body!;
+
+					var headerPart = mainPart.AddNewPart<HeaderPart>();
+					headerPart.Header = new DocumentFormat.OpenXml.Wordprocessing.Header(new WpParagraph(new WpRun(new WpText("Header Content"))));
+					headerPart.Header.Save();
+
+					var footerPart = mainPart.AddNewPart<FooterPart>();
+					footerPart.Footer = new DocumentFormat.OpenXml.Wordprocessing.Footer(new WpParagraph(new WpRun(new WpText("Footer Content"))));
+					footerPart.Footer.Save();
+
+					body.AppendChild(new WpParagraph(new WpRun(new WpText("Body Content"))));
+					body.AppendChild(new SectionProperties(
+						new HeaderReference { Type = HeaderFooterValues.Default, Id = mainPart.GetIdOfPart(headerPart) },
+						new FooterReference { Type = HeaderFooterValues.Default, Id = mainPart.GetIdOfPart(footerPart) }
+					));
+					mainPart.Document.Save();
+				}
+
 				ms.Position = 0;
 
 				var service = new DocumentConverterService();
@@ -218,25 +255,38 @@ namespace DocumentConverter.Tests
 		[Fact]
 		public void TestConvertXlsxToHtml()
 		{
-			var workbook = new NPOI.XSSF.UserModel.XSSFWorkbook();
-			var sheet = workbook.CreateSheet("TestSheet");
-			var row1 = sheet.CreateRow(0);
-			row1.CreateCell(0).SetCellValue("Header 1");
-			row1.CreateCell(1).SetCellValue("Header 2");
-
-			var row2 = sheet.CreateRow(1);
-			row2.CreateCell(0).SetCellValue("Data 1");
-			row2.CreateCell(1).SetCellValue("Data 2");
-
-			// Merged cell
-			sheet.AddMergedRegion(new NPOI.SS.Util.CellRangeAddress(2, 2, 0, 1));
-			var row3 = sheet.CreateRow(2);
-			row3.CreateCell(0).SetCellValue("Merged Cell");
-
 			var ms = new NonClosingMemoryStream();
 			try
 			{
-				workbook.Write(ms);
+				using (var workbook = SpreadsheetDocument.Create(ms, SpreadsheetDocumentType.Workbook, true))
+				{
+					var wbPart = workbook.AddWorkbookPart();
+					wbPart.Workbook = new Workbook();
+					var wsPart = wbPart.AddNewPart<WorksheetPart>();
+
+					var sheetData = new SheetData(
+						new Row(
+							new Cell { CellReference = "A1", DataType = CellValues.InlineString, InlineString = new InlineString(new DocumentFormat.OpenXml.Spreadsheet.Text("Header 1")) },
+							new Cell { CellReference = "B1", DataType = CellValues.InlineString, InlineString = new InlineString(new DocumentFormat.OpenXml.Spreadsheet.Text("Header 2")) }
+						) { RowIndex = 1 },
+						new Row(
+							new Cell { CellReference = "A2", DataType = CellValues.InlineString, InlineString = new InlineString(new DocumentFormat.OpenXml.Spreadsheet.Text("Data 1")) },
+							new Cell { CellReference = "B2", DataType = CellValues.InlineString, InlineString = new InlineString(new DocumentFormat.OpenXml.Spreadsheet.Text("Data 2")) }
+						) { RowIndex = 2 },
+						new Row(
+							new Cell { CellReference = "A3", DataType = CellValues.InlineString, InlineString = new InlineString(new DocumentFormat.OpenXml.Spreadsheet.Text("Merged Cell")) }
+						) { RowIndex = 3 }
+					);
+
+					var mergeCells = new MergeCells(new MergeCell { Reference = "A3:B3" }) { Count = 1 };
+					wsPart.Worksheet = new Worksheet(sheetData, mergeCells);
+					wsPart.Worksheet.Save();
+
+					var sheets = wbPart.Workbook.AppendChild(new Sheets());
+					sheets.AppendChild(new Sheet { Id = wbPart.GetIdOfPart(wsPart), SheetId = 1, Name = "TestSheet" });
+					wbPart.Workbook.Save();
+				}
+
 				ms.Position = 0;
 
 				var service = new DocumentConverterService();
@@ -324,13 +374,13 @@ namespace DocumentConverter.Tests
 				if (extensions.Contains(ext))
 				{
 					var result = service.ConvertToHtml(file);
-					if (result.IsSuccess)
-					{
-						string extName = ext.TrimStart('.');
-						string outputFileName = $"{Path.GetFileNameWithoutExtension(file)}_{extName}.html";
-						string outputPath = Path.Combine(outputDir, outputFileName);
-						File.WriteAllText(outputPath, result.Value);
-					}
+					Assert.True(result.IsSuccess, $"Failed to convert {Path.GetFileName(file)}: {result.ErrorMessage}");
+					Assert.NotEmpty(result.Value);
+
+					string extName = ext.TrimStart('.');
+					string outputFileName = $"{Path.GetFileNameWithoutExtension(file)}_{extName}.html";
+					string outputPath = Path.Combine(outputDir, outputFileName);
+					File.WriteAllText(outputPath, result.Value);
 				}
 			}
 		}
@@ -338,15 +388,20 @@ namespace DocumentConverter.Tests
 		[Fact]
 		public void TestHtmlWrapperOption()
 		{
-			var doc = new NPOI.XWPF.UserModel.XWPFDocument();
-			var p1 = doc.CreateParagraph();
-			var r1 = p1.CreateRun();
-			r1.SetText("Test paragraph content");
-
 			var ms = new NonClosingMemoryStream();
 			try
 			{
-				doc.Write(ms);
+				using (var doc = WordprocessingDocument.Create(ms, WordprocessingDocumentType.Document, true))
+				{
+					var mainPart = doc.AddMainDocumentPart();
+					mainPart.Document = new Document(
+						new Body(
+							new WpParagraph(new WpRun(new WpText("Test paragraph content")))
+						)
+					);
+					mainPart.Document.Save();
+				}
+
 				ms.Position = 0;
 
 				var service = new DocumentConverterService();
@@ -441,6 +496,85 @@ namespace DocumentConverter.Tests
 		}
 
 		[Fact]
+		public void TestHtmlToPdfWithTableListAndImage()
+		{
+			string pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+			string html = $@"
+				<h1>Report Heading</h1>
+				<ul><li>First bullet item</li><li>Second bullet item</li></ul>
+				<table>
+					<tr><th>Col A</th><th>Col B</th></tr>
+					<tr><td>Alpha Value</td><td>Beta Value</td></tr>
+				</table>
+				<p><img src=""data:image/png;base64,{pngBase64}"" width=""32"" height=""32"" /></p>";
+
+			var service = new DocumentConverterService();
+			var pdfResult = service.ConvertFromHtml(html, ".pdf");
+			Assert.True(pdfResult.IsSuccess, $"Failed to convert rich HTML to PDF: {pdfResult.ErrorMessage}");
+			Assert.NotEmpty(pdfResult.Value);
+
+			using (var ms = new MemoryStream(pdfResult.Value))
+			{
+				var readResult = service.ConvertToHtml(ms, ".pdf");
+				Assert.True(readResult.IsSuccess, $"Failed to read generated PDF: {readResult.ErrorMessage}");
+				Assert.Contains("Report Heading", readResult.Value);
+				Assert.Contains("First bullet item", readResult.Value);
+				Assert.Contains("Alpha Value", readResult.Value);
+				Assert.Contains("Beta Value", readResult.Value);
+			}
+		}
+
+		[Fact]
+		public void TestConvertLegacyBiffXlsStreamToHtml()
+		{
+			// Build a valid minimal BIFF2 .xls binary stream (BOF + LABEL + NUMBER + EOF)
+			using (var ms = new MemoryStream())
+			using (var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true))
+			{
+				// BOF record (BIFF2: opcode 0x0009, len 4, version=0x0002, type=0x0010 worksheet)
+				bw.Write((ushort)0x0009);
+				bw.Write((ushort)4);
+				bw.Write((ushort)0x0002);
+				bw.Write((ushort)0x0010);
+
+				// LABEL record at (0, 0): opcode 0x0004
+				byte[] labelBytes = Encoding.ASCII.GetBytes("LegacyXlsHeader");
+				bw.Write((ushort)0x0004);
+				bw.Write((ushort)(8 + labelBytes.Length));
+				bw.Write((ushort)0); // row
+				bw.Write((ushort)0); // col
+				bw.Write((byte)0);   // rgbAttr0
+				bw.Write((byte)0);   // rgbAttr1
+				bw.Write((byte)0);   // rgbAttr2
+				bw.Write((byte)labelBytes.Length);
+				bw.Write(labelBytes);
+
+				// NUMBER record at (0, 1): opcode 0x0003
+				bw.Write((ushort)0x0003);
+				bw.Write((ushort)15);
+				bw.Write((ushort)0); // row
+				bw.Write((ushort)1); // col
+				bw.Write((byte)0);   // rgbAttr0
+				bw.Write((byte)0);   // rgbAttr1
+				bw.Write((byte)0);   // rgbAttr2
+				bw.Write(42.5d);
+
+				// EOF record: opcode 0x000A, len 0
+				bw.Write((ushort)0x000A);
+				bw.Write((ushort)0);
+				bw.Flush();
+
+				ms.Position = 0;
+				var service = new DocumentConverterService();
+				var result = service.ConvertToHtml(ms, ".xls");
+
+				Assert.True(result.IsSuccess, $"Failed to convert legacy XLS stream: {result.ErrorMessage}");
+				Assert.Contains("LegacyXlsHeader", result.Value);
+				Assert.Contains("42.5", result.Value);
+			}
+		}
+
+		[Fact]
 		public void TestRoundTripFile()
 		{
 			string root = GetWorkspaceRoot();
@@ -448,7 +582,7 @@ namespace DocumentConverter.Tests
 			string tempPath = Path.Combine(root, "temp_roundtrip.docx");
 
 			var service = new DocumentConverterService();
-			
+
 			// HTML -> DOCX (File)
 			var writeResult = service.ConvertFromHtml(testHtml, ".docx", tempPath);
 			Assert.True(writeResult.IsSuccess, $"Failed to write roundtrip file: {writeResult.ErrorMessage}");
@@ -465,7 +599,7 @@ namespace DocumentConverter.Tests
 			{
 				if (File.Exists(tempPath)) File.Delete(tempPath);
 			}
-			catch {}
+			catch { }
 		}
 
 		[Fact]
@@ -577,6 +711,110 @@ namespace DocumentConverter.Tests
 			Assert.NotNull(bytes);
 			Assert.True(bytes.Length > 0);
 			Assert.True(DocumentConverter.Helpers.ImageHelper.IsValidImage(bytes));
+		}
+
+		[Fact]
+		public void TestGeneratedDocxAndXlsxPassOpenXmlValidation()
+		{
+			string pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+			string html = $@"
+				<h1>Validation Title</h1>
+				<p style=""text-align: center;"">Text with <strong>bold</strong>, <em>italic</em>, <u>underline</u>, and <span style=""color: #ff0000; font-size: 14pt;"">red</span>.</p>
+				<ul><li>Item 1</li><li>Item 2</li></ul>
+				<table name=""ValidationSheet"">
+					<tr><th>Name</th><th>Amount</th><th>Active</th><th>Date</th></tr>
+					<tr><td>Widget</td><td>99.95</td><td>true</td><td>2026-06-15</td></tr>
+					<tr><td colspan=""4"" style=""background-color: #D9E1F2; text-align: center;"">Summary</td></tr>
+				</table>
+				<p><img src=""data:image/png;base64,{pngBase64}"" width=""40"" height=""40"" /></p>";
+
+			var service = new DocumentConverterService();
+			var validator = new OpenXmlValidator(FileFormatVersions.Office2019);
+
+			// 1. Validate generated DOCX against OpenXML schema
+			var docxResult = service.ConvertFromHtml(html, ".docx");
+			Assert.True(docxResult.IsSuccess, $"DOCX generation failed: {docxResult.ErrorMessage}");
+			using (var docxMs = new MemoryStream(docxResult.Value))
+			using (var wordDoc = WordprocessingDocument.Open(docxMs, false))
+			{
+				var docxErrors = validator.Validate(wordDoc, TestContext.Current.CancellationToken).ToList();
+				Assert.True(docxErrors.Count == 0,
+					$"Generated DOCX has OpenXML validation errors: {string.Join("; ", docxErrors.Select(e => $"{e.Path?.XPath}: {e.Description}"))}");
+			}
+
+			// 2. Validate generated XLSX against OpenXML schema
+			var xlsxResult = service.ConvertFromHtml(html, ".xlsx");
+			Assert.True(xlsxResult.IsSuccess, $"XLSX generation failed: {xlsxResult.ErrorMessage}");
+			using (var xlsxMs = new MemoryStream(xlsxResult.Value))
+			using (var sheetDoc = SpreadsheetDocument.Open(xlsxMs, false))
+			{
+				var xlsxErrors = validator.Validate(sheetDoc, TestContext.Current.CancellationToken).ToList();
+				Assert.True(xlsxErrors.Count == 0,
+					$"Generated XLSX has OpenXML validation errors: {string.Join("; ", xlsxErrors.Select(e => $"{e.Path?.XPath}: {e.Description}"))}");
+			}
+		}
+
+		[Fact]
+		public void TestTurkishUnicodeRoundTripAcrossFormats()
+		{
+			string sampleText = "Şanlıurfa İstanbul Öğrenci Çalışma Gümüş";
+			string html = $"<h1>{sampleText}</h1><table><tr><th>Başlık</th></tr><tr><td>{sampleText}</td></tr></table>";
+			var service = new DocumentConverterService();
+
+			// DOCX roundtrip
+			var docxBytes = service.ConvertFromHtml(html, ".docx");
+			Assert.True(docxBytes.IsSuccess, docxBytes.ErrorMessage);
+			using (var ms = new MemoryStream(docxBytes.Value))
+			{
+				var back = service.ConvertToHtml(ms, ".docx");
+				Assert.True(back.IsSuccess, back.ErrorMessage);
+				Assert.Contains(sampleText, back.Value);
+			}
+
+			// XLSX roundtrip
+			var xlsxBytes = service.ConvertFromHtml(html, ".xlsx");
+			Assert.True(xlsxBytes.IsSuccess, xlsxBytes.ErrorMessage);
+			using (var ms = new MemoryStream(xlsxBytes.Value))
+			{
+				var back = service.ConvertToHtml(ms, ".xlsx");
+				Assert.True(back.IsSuccess, back.ErrorMessage);
+				Assert.Contains(sampleText, back.Value);
+			}
+
+			// PDF roundtrip
+			var pdfBytes = service.ConvertFromHtml(html, ".pdf");
+			Assert.True(pdfBytes.IsSuccess, pdfBytes.ErrorMessage);
+			using (var ms = new MemoryStream(pdfBytes.Value))
+			{
+				var back = service.ConvertToHtml(ms, ".pdf");
+				Assert.True(back.IsSuccess, back.ErrorMessage);
+				Assert.Contains("İstanbul", back.Value);
+				Assert.Contains("Çalışma", back.Value);
+			}
+		}
+
+		[Fact]
+		public void TestDocToHtmlHandlesDocxFallbackAndInvalidStream()
+		{
+			var service = new DocumentConverterService();
+
+			// 1. Valid DOCX content passed with .doc extension should still convert cleanly
+			var docxResult = service.ConvertFromHtml("<p>Doc fallback content</p>", ".docx");
+			Assert.True(docxResult.IsSuccess);
+			using (var ms = new MemoryStream(docxResult.Value))
+			{
+				var docReadResult = service.ConvertToHtml(ms, ".doc");
+				Assert.True(docReadResult.IsSuccess, docReadResult.ErrorMessage);
+				Assert.Contains("Doc fallback content", docReadResult.Value);
+			}
+
+			// 2. Corrupt/invalid stream should return a clean failure without throwing
+			using (var invalidMs = new MemoryStream(Encoding.UTF8.GetBytes("not a valid doc binary")))
+			{
+				var failResult = service.ConvertToHtml(invalidMs, ".doc");
+				Assert.False(failResult.IsSuccess);
+				Assert.Contains("DOC conversion failed", failResult.ErrorMessage);
+			}
 		}
 	}
 }

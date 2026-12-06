@@ -62,7 +62,18 @@ namespace DocumentConverter.Converters
 					htmlBuilder.AppendLine("<body>");
 				}
 
-				using (PdfDocument document = PdfDocument.Open(stream))
+				MemoryStream bufferedStream = null;
+				Stream pdfStream = stream;
+				if (!stream.CanSeek)
+				{
+					bufferedStream = new MemoryStream();
+					stream.CopyTo(bufferedStream);
+					bufferedStream.Position = 0;
+					pdfStream = bufferedStream;
+				}
+
+				using (bufferedStream)
+				using (PdfDocument document = PdfDocument.Open(pdfStream))
 				{
 					int pageCount = document.NumberOfPages;
 					for (int pNum = 1; pNum <= pageCount; pNum++)
@@ -139,7 +150,7 @@ namespace DocumentConverter.Converters
 								{
 									try
 									{
-										var raw = img.RawBytes.ToArray();
+										var raw = img.RawMemory.ToArray();
 										if (raw.Length >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF)
 										{
 											imgBytes = raw;
@@ -161,8 +172,8 @@ namespace DocumentConverter.Converters
 								{
 									elements.Add(new PageElement
 									{
-										Bottom = img.Bounds.Bottom,
-										Height = img.Bounds.Height,
+										Bottom = img.BoundingBox.Bottom,
+										Height = img.BoundingBox.Height,
 										Type = ElementType.Image,
 										ImageData = imgBytes,
 										ImageMime = mime

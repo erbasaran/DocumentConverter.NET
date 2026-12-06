@@ -1,37 +1,32 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-	<PropertyGroup>
-		<TargetFramework>netstandard2.0</TargetFramework>
-		<GeneratePackageOnBuild>true</GeneratePackageOnBuild>
-		<AssemblyName>DocumentConverter</AssemblyName>
-		<PackageId>DocumentConverter</PackageId>
-		<Version>1.0.6</Version>
-		<Authors>Ramazan Erbasaran</Authors>
-		<Copyright>Copyright © 2026 Ramazan Erbasaran</Copyright>
-		<Description>DocumentConverter is a powerful document converter library that supports HTML to PDF, XLSX, and DOCX conversion, as well as PDF, XLS, XLSX, DOC, and DOCX to HTML conversion. It provides a simple and efficient API for transforming documents between popular formats while preserving content and structure.</Description>
-		<PackageTags>document-converter file-converter convert converter html-converter excel-to-html word-to-html pdf-to-html xls xlsx doc docx pdf dotnet net-standard net document-processing</PackageTags>
-		<PackageLicenseExpression>MIT</PackageLicenseExpression>
-		<PackageProjectUrl>https://github.com/erbasaran/DocumentConverter.NET</PackageProjectUrl>
-		<RepositoryUrl>https://github.com/erbasaran/DocumentConverter.NET</RepositoryUrl>
-		<PackageReadmeFile>README.md</PackageReadmeFile>
-		<PackageIcon>icon.png</PackageIcon>
-	</PropertyGroup>
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AssemblyName>DocumentConverter</AssemblyName>
+    <PackageId>DocumentConverter</PackageId>
+    <Description>DocumentConverter is a powerful document converter library that supports HTML to PDF, XLSX, and DOCX conversion, as well as PDF, XLS, XLSX, DOC, and DOCX to HTML conversion. It provides a simple and efficient API for transforming documents between popular formats while preserving content and structure.</Description>
+    <PackageTags>document-converter file-converter convert converter html-converter excel-to-html word-to-html pdf-to-html xls xlsx doc docx pdf dotnet net-standard net document-processing</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
+  </PropertyGroup>
 
-	<ItemGroup>
-		<None Include="..\..\README.md" Pack="true" PackagePath="\" />
-		<None Include="..\..\LICENSE" Pack="true" PackagePath="\" />
-		<None Include="..\..\icon.png" Pack="true" PackagePath="\" />
-	</ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="\" />
+    <None Include="..\..\icon.png" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
-	<ItemGroup>
-		<PackageReference Include="HtmlAgilityPack" Version="1.12.4" />
-		<PackageReference Include="NPOI" Version="2.5.6" />
-		<PackageReference Include="PDFsharp" Version="6.2.4" />
-		<PackageReference Include="ScratchPad.NPOI.HWPF" Version="2.5.7" />
-		<PackageReference Include="System.Drawing.Common" Version="10.0.9" />
-		<PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.13" />
-		<PackageReference Include="System.Text.Encoding.CodePages" Version="10.0.9" />
-		<PackageReference Include="UglyToad.PdfPig" Version="1.7.0-custom-5" />
-	</ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="b2xtranslator.doc" />
+    <PackageReference Include="DocumentFormat.OpenXml" />
+    <PackageReference Include="ExcelDataReader" />
+    <PackageReference Include="HtmlAgilityPack" />
+    <PackageReference Include="PdfPig" />
+    <PackageReference Include="System.Text.Encoding.CodePages" />
+  </ItemGroup>
 
 </Project>

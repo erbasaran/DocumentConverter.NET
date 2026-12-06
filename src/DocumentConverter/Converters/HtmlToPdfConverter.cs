@@ -2,19 +2,21 @@ namespace DocumentConverter.Converters
 {
 	using System;
 	using System.Collections.Generic;
+	using System.Globalization;
 	using System.IO;
-	using System.Linq;
 	using System.Text;
 	using System.Text.RegularExpressions;
 	using DocumentConverter.Abstractions;
+	using DocumentConverter.Helpers;
 	using DocumentConverter.Models;
 	using HtmlAgilityPack;
-	using PdfSharp.Drawing;
-	using PdfSharp.Drawing.Layout;
-	using PdfSharp.Pdf;
+	using UglyToad.PdfPig.Content;
+	using UglyToad.PdfPig.Core;
+	using UglyToad.PdfPig.Fonts.Standard14Fonts;
+	using UglyToad.PdfPig.Writer;
 
 	/// <summary>
-	/// Converts HTML content back to a PDF document using PdfSharpCore.
+	/// Converts HTML content back to a PDF document using UglyToad.PdfPig.
 	/// </summary>
 	public class HtmlToPdfConverter : IHtmlToDocumentConverter
 	{
@@ -22,6 +24,50 @@ namespace DocumentConverter.Converters
 		private const double MarginRight = 50;
 		private const double MarginTop = 50;
 		private const double MarginBottom = 50;
+
+		private sealed class ResolvedFont
+		{
+			public PdfDocumentBuilder.AddedFont Font { get; }
+			public bool IsTrueType { get; }
+
+			public ResolvedFont(PdfDocumentBuilder.AddedFont font, bool isTrueType)
+			{
+				Font = font;
+				IsTrueType = isTrueType;
+			}
+		}
+
+		private sealed class FontPalette
+		{
+			public ResolvedFont Regular { get; }
+			public ResolvedFont Bold { get; }
+			public ResolvedFont Italic { get; }
+
+			public FontPalette(PdfDocumentBuilder builder)
+			{
+				Regular = RegisterFont(builder, isBold: false, isItalic: false, Standard14Font.Helvetica);
+				Bold = RegisterFont(builder, isBold: true, isItalic: false, Standard14Font.HelveticaBold);
+				Italic = RegisterFont(builder, isBold: false, isItalic: true, Standard14Font.HelveticaOblique);
+			}
+
+			private static ResolvedFont RegisterFont(PdfDocumentBuilder builder, bool isBold, bool isItalic, Standard14Font fallback)
+			{
+				try
+				{
+					byte[] fontBytes = CrossPlatformFontResolver.ResolveFontBytes("Arial", isBold, isItalic);
+					if (fontBytes != null && fontBytes.Length > 0 && builder.CanUseTrueTypeFont(fontBytes, out _))
+					{
+						return new ResolvedFont(builder.AddTrueTypeFont(fontBytes), isTrueType: true);
+					}
+				}
+				catch
+				{
+					// Fall back to built-in Standard14 PDF font
+				}
+
+				return new ResolvedFont(builder.AddStandard14Font(fallback), isTrueType: false);
+			}
+		}
 
 		public Result<byte[]> Convert(string html)
 		{
@@ -32,25 +78,19 @@ namespace DocumentConverter.Converters
 
 			try
 			{
-				DocumentConverter.Helpers.CrossPlatformFontResolver.EnsureRegistered();
-				var doc = new PdfDocument();
 				var htmlDoc = new HtmlDocument();
 				htmlDoc.LoadHtml(html);
 
-				// Initialize first page
-				PdfPage page = doc.AddPage();
-				XGraphics gfx = XGraphics.FromPdfPage(page);
-				double currentY = MarginTop;
-
-				var bodyNode = htmlDoc.DocumentNode.SelectSingleNode("//body") ?? htmlDoc.DocumentNode;
-
-				// Process nodes flow layout
-				ProcessNodes(bodyNode.ChildNodes, doc, ref page, ref gfx, ref currentY);
-
-				using (var ms = new MemoryStream())
+				using (var builder = new PdfDocumentBuilder())
 				{
-					doc.Save(ms);
-					return Result<byte[]>.Success(ms.ToArray());
+					var fonts = new FontPalette(builder);
+					PdfPageBuilder page = builder.AddPage(PageSize.A4);
+					double currentY = MarginTop;
+
+					var bodyNode = htmlDoc.DocumentNode.SelectSingleNode("//body") ?? htmlDoc.DocumentNode;
+					ProcessNodes(bodyNode.ChildNodes, builder, fonts, ref page, ref currentY);
+
+					return Result<byte[]>.Success(builder.Build());
 				}
 			}
 			catch (Exception ex)
@@ -59,33 +99,44 @@ namespace DocumentConverter.Converters
 			}
 		}
 
-		private void ProcessNodes(HtmlNodeCollection nodes, PdfDocument doc, ref PdfPage page, ref XGraphics gfx, ref double currentY)
+		private void ProcessNodes(
+			HtmlNodeCollection nodes,
+			PdfDocumentBuilder builder,
+			FontPalette fonts,
+			ref PdfPageBuilder page,
+			ref double currentY)
 		{
 			if (nodes == null) return;
 
-			double printableWidth = page.Width.Point - MarginLeft - MarginRight;
+			double printableWidth = page.PageSize.Width - MarginLeft - MarginRight;
 
 			foreach (var node in nodes)
 			{
+				if (node.NodeType == HtmlNodeType.Comment)
+				{
+					continue;
+				}
+
 				if (node.NodeType == HtmlNodeType.Text)
 				{
-					string text = node.InnerText?.Trim();
+					string text = HtmlEntity.DeEntitize(node.InnerText)?.Trim();
 					if (string.IsNullOrEmpty(text)) continue;
 
-					// Draw text paragraph
-					var font = new XFont("Arial", 10, XFontStyleEx.Regular);
-					DrawParagraph(text, font, doc, ref page, ref gfx, ref currentY, printableWidth);
+					DrawParagraph(text, fonts.Regular, 10, builder, ref page, ref currentY, printableWidth);
 					continue;
 				}
 
 				string tagName = node.Name.ToLowerInvariant();
 
-				// Explicit Page Divider handling for perfect round-trip
+				if (tagName == "head" || tagName == "style" || tagName == "script")
+				{
+					continue;
+				}
+
+				// Explicit Page Divider handling for round-trip fidelity
 				if (tagName == "div" && node.GetAttributeValue("class", "") == "page-divider")
 				{
-					// Start new page
-					page = doc.AddPage();
-					gfx = XGraphics.FromPdfPage(page);
+					page = builder.AddPage(PageSize.A4);
 					currentY = MarginTop;
 					continue;
 				}
@@ -106,34 +157,31 @@ namespace DocumentConverter.Converters
 							else if (tagName == "h4") size = 12;
 							else if (tagName == "h5" || tagName == "h6") size = 11;
 
-							var font = new XFont("Arial", size, XFontStyleEx.Bold);
-							currentY += 8; // spacing before heading
-							DrawParagraph(node.InnerText?.Trim() ?? "", font, doc, ref page, ref gfx, ref currentY, printableWidth);
-							currentY += 6; // spacing after heading
+							currentY += 8;
+							string headingText = HtmlEntity.DeEntitize(node.InnerText)?.Trim() ?? string.Empty;
+							DrawParagraph(headingText, fonts.Bold, size, builder, ref page, ref currentY, printableWidth);
+							currentY += 6;
 							break;
 						}
 					case "p":
 					case "div":
 						{
-							currentY += 4; // paragraph spacing
+							currentY += 4;
 
-							// Check if this node contains any img elements
 							bool hasImages = node.SelectNodes(".//img") != null;
-
 							if (hasImages)
 							{
-								// Recursively process child nodes to handle both text and images
-								ProcessNodes(node.ChildNodes, doc, ref page, ref gfx, ref currentY);
+								ProcessNodes(node.ChildNodes, builder, fonts, ref page, ref currentY);
 							}
 							else
 							{
-								// No images, render as plain text paragraph
-								var styleAttr = node.GetAttributeValue("style", "");
-								bool isBold = styleAttr.Contains("font-weight: bold") || styleAttr.Contains("font-weight:bold");
-								var fontStyle = isBold ? XFontStyleEx.Bold : XFontStyleEx.Regular;
-								var font = new XFont("Arial", 10, fontStyle);
+								string styleAttr = node.GetAttributeValue("style", "");
+								bool isBold = styleAttr.IndexOf("font-weight: bold", StringComparison.OrdinalIgnoreCase) >= 0 ||
+											  styleAttr.IndexOf("font-weight:bold", StringComparison.OrdinalIgnoreCase) >= 0;
+								var font = isBold ? fonts.Bold : fonts.Regular;
+								string paragraphText = HtmlEntity.DeEntitize(node.InnerText)?.Trim() ?? string.Empty;
 
-								DrawParagraph(node.InnerText?.Trim() ?? "", font, doc, ref page, ref gfx, ref currentY, printableWidth);
+								DrawParagraph(paragraphText, font, 10, builder, ref page, ref currentY, printableWidth);
 							}
 
 							currentY += 4;
@@ -146,65 +194,80 @@ namespace DocumentConverter.Converters
 							var liNodes = node.SelectNodes(".//li");
 							if (liNodes != null)
 							{
-								var font = new XFont("Arial", 10, XFontStyleEx.Regular);
 								foreach (var li in liNodes)
 								{
-									string bullet = tagName == "ol" ? $"{index++}. " : "• ";
-									string text = bullet + (li.InnerText?.Trim() ?? "");
-									DrawParagraph(text, font, doc, ref page, ref gfx, ref currentY, printableWidth, indent: 15);
+									string bullet = tagName == "ol"
+										? $"{index++}. "
+										: (fonts.Regular.IsTrueType ? "• " : "- ");
+									string text = bullet + (HtmlEntity.DeEntitize(li.InnerText)?.Trim() ?? string.Empty);
+									DrawParagraph(text, fonts.Regular, 10, builder, ref page, ref currentY, printableWidth, indent: 15);
 								}
 							}
 							break;
 						}
 					case "table":
 						{
-							ProcessTableNode(node, doc, ref page, ref gfx, ref currentY, printableWidth);
+							ProcessTableNode(node, builder, fonts, ref page, ref currentY, printableWidth);
 							break;
 						}
 					case "img":
 						{
-							ProcessImageNode(node, doc, ref page, ref gfx, ref currentY, printableWidth);
+							ProcessImageNode(node, builder, fonts, ref page, ref currentY, printableWidth);
 							break;
 						}
 					case "br":
 						{
-							currentY += 12; // line height
+							currentY += 12;
 							break;
 						}
 					default:
-						// Skip containers or recursively process child nodes
 						if (node.HasChildNodes)
 						{
-							ProcessNodes(node.ChildNodes, doc, ref page, ref gfx, ref currentY);
+							ProcessNodes(node.ChildNodes, builder, fonts, ref page, ref currentY);
 						}
 						break;
 				}
 			}
 		}
 
-		private void DrawParagraph(string text, XFont font, PdfDocument doc, ref PdfPage page, ref XGraphics gfx, ref double currentY, double printableWidth, double indent = 0)
+		private void DrawParagraph(
+			string text,
+			ResolvedFont font,
+			double fontSize,
+			PdfDocumentBuilder builder,
+			ref PdfPageBuilder page,
+			ref double currentY,
+			double printableWidth,
+			double indent = 0)
 		{
 			if (string.IsNullOrEmpty(text)) return;
 
+			string safeText = SanitizeForFont(text, font);
 			double drawWidth = printableWidth - indent;
-			var lines = WrapText(text, font, gfx, drawWidth);
-
-			double lineHeight = font.Size * 1.25;
+			var lines = WrapText(safeText, font, fontSize, page, drawWidth);
+			double lineHeight = fontSize * 1.25;
 
 			foreach (var line in lines)
 			{
-				EnsureVerticalSpace(lineHeight, doc, ref page, ref gfx, ref currentY);
-				gfx.DrawString(line, font, XBrushes.Black, MarginLeft + indent, currentY + font.Size);
+				EnsureVerticalSpace(lineHeight, builder, ref page, ref currentY);
+				double baselineY = page.PageSize.Height - (currentY + fontSize);
+				page.SetTextAndFillColor(0, 0, 0);
+				page.AddText(line, fontSize, new PdfPoint(MarginLeft + indent, baselineY), font.Font);
 				currentY += lineHeight;
 			}
 		}
 
-		private void ProcessTableNode(HtmlNode tableNode, PdfDocument doc, ref PdfPage page, ref XGraphics gfx, ref double currentY, double printableWidth)
+		private void ProcessTableNode(
+			HtmlNode tableNode,
+			PdfDocumentBuilder builder,
+			FontPalette fonts,
+			ref PdfPageBuilder page,
+			ref double currentY,
+			double printableWidth)
 		{
 			var rows = tableNode.SelectNodes(".//tr");
 			if (rows == null || rows.Count == 0) return;
 
-			// Determine max columns, taking colspan into account
 			int maxCols = 0;
 			foreach (var row in rows)
 			{
@@ -214,7 +277,7 @@ namespace DocumentConverter.Converters
 					int colCount = 0;
 					foreach (var cell in cells)
 					{
-						colCount += cell.GetAttributeValue("colspan", 1);
+						colCount += Math.Max(1, cell.GetAttributeValue("colspan", 1));
 					}
 					maxCols = Math.Max(maxCols, colCount);
 				}
@@ -223,76 +286,73 @@ namespace DocumentConverter.Converters
 			if (maxCols == 0) return;
 
 			double colWidth = printableWidth / maxCols;
-			double cellPadding = 4;
+			const double cellPadding = 4;
+			const double tableFontSize = 9;
 
-			currentY += 10; // spacing before table
-
-			var regularFont = new XFont("Arial", 9, XFontStyleEx.Regular);
-			var headerFont = new XFont("Arial", 9, XFontStyleEx.Bold);
+			currentY += 10;
 
 			foreach (var row in rows)
 			{
 				var cells = row.SelectNodes("th|td");
 				if (cells == null) continue;
 
-				// We need to measure row height first
 				double maxRowHeight = 0;
 				var cellLinesList = new List<List<string>>();
 
 				for (int i = 0; i < cells.Count; i++)
 				{
 					var cell = cells[i];
-					bool isHeader = cell.Name.ToLowerInvariant() == "th";
-					var font = isHeader ? headerFont : regularFont;
-					int colspan = cell.GetAttributeValue("colspan", 1);
+					bool isHeader = cell.Name.Equals("th", StringComparison.OrdinalIgnoreCase);
+					var font = isHeader ? fonts.Bold : fonts.Regular;
+					int colspan = Math.Max(1, cell.GetAttributeValue("colspan", 1));
 					double cellWidth = colWidth * colspan;
 
-					string text = cell.InnerText?.Trim() ?? "";
-					var lines = WrapText(text, font, gfx, cellWidth - (cellPadding * 2));
+					string text = SanitizeForFont(HtmlEntity.DeEntitize(cell.InnerText)?.Trim() ?? string.Empty, font);
+					var lines = WrapText(text, font, tableFontSize, page, cellWidth - (cellPadding * 2));
 					cellLinesList.Add(lines);
 
-					double cellHeight = (lines.Count * font.Size * 1.25) + (cellPadding * 2);
+					double cellHeight = (lines.Count * tableFontSize * 1.25) + (cellPadding * 2);
 
-					// Also check for images inside the cell and add their height!
 					var imgNodes = cell.SelectNodes(".//img");
 					if (imgNodes != null)
 					{
 						foreach (var imgNode in imgNodes)
 						{
 							double imgHeight = GetImageHeightForCell(imgNode, cellWidth - (cellPadding * 2));
-							cellHeight += imgHeight + 4; // spacing
+							cellHeight += imgHeight + 4;
 						}
 					}
 
-					maxRowHeight = Math.Max(maxRowHeight, cellHeight);
+					maxRowHeight = Math.Max(maxRowHeight, Math.Max(cellHeight, tableFontSize * 1.25 + cellPadding * 2));
 				}
 
-				// If we don't have cells, skip row
 				if (cellLinesList.Count == 0) continue;
 
-				// Ensure space for the row
-				EnsureVerticalSpace(maxRowHeight, doc, ref page, ref gfx, ref currentY);
+				EnsureVerticalSpace(maxRowHeight, builder, ref page, ref currentY);
 
-				// Draw cells
 				double currentX = MarginLeft;
 				for (int i = 0; i < cells.Count; i++)
 				{
 					var cell = cells[i];
-					bool isHeader = cell.Name.ToLowerInvariant() == "th";
-					var font = isHeader ? headerFont : regularFont;
+					bool isHeader = cell.Name.Equals("th", StringComparison.OrdinalIgnoreCase);
+					var font = isHeader ? fonts.Bold : fonts.Regular;
 					var lines = cellLinesList[i];
-					int colspan = cell.GetAttributeValue("colspan", 1);
+					int colspan = Math.Max(1, cell.GetAttributeValue("colspan", 1));
 					double cellWidth = colWidth * colspan;
 
-					// Draw cell borders
-					gfx.DrawRectangle(XPens.DarkGray, currentX, currentY, cellWidth, maxRowHeight);
+					// Draw cell border
+					double rectBottomY = page.PageSize.Height - (currentY + maxRowHeight);
+					page.SetStrokeColor(169, 169, 169);
+					page.DrawRectangle(new PdfPoint(currentX, rectBottomY), cellWidth, maxRowHeight, 0.5);
 
 					// Draw cell text
 					double textY = currentY + cellPadding;
-					double lineHeight = font.Size * 1.25;
+					double lineHeight = tableFontSize * 1.25;
+					page.SetTextAndFillColor(0, 0, 0);
 					foreach (var line in lines)
 					{
-						gfx.DrawString(line, font, XBrushes.Black, currentX + cellPadding, textY + font.Size);
+						double baselineY = page.PageSize.Height - (textY + tableFontSize);
+						page.AddText(line, tableFontSize, new PdfPoint(currentX + cellPadding, baselineY), font.Font);
 						textY += lineHeight;
 					}
 
@@ -303,7 +363,7 @@ namespace DocumentConverter.Converters
 						double imgY = textY;
 						foreach (var imgNode in imgNodes)
 						{
-							DrawImageInCell(imgNode, gfx, currentX + cellPadding, ref imgY, cellWidth - (cellPadding * 2));
+							DrawImageInCell(imgNode, page, currentX + cellPadding, ref imgY, cellWidth - (cellPadding * 2));
 						}
 					}
 
@@ -313,10 +373,16 @@ namespace DocumentConverter.Converters
 				currentY += maxRowHeight;
 			}
 
-			currentY += 10; // spacing after table
+			currentY += 10;
 		}
 
-		private void ProcessImageNode(HtmlNode node, PdfDocument doc, ref PdfPage page, ref XGraphics gfx, ref double currentY, double printableWidth)
+		private void ProcessImageNode(
+			HtmlNode node,
+			PdfDocumentBuilder builder,
+			FontPalette fonts,
+			ref PdfPageBuilder page,
+			ref double currentY,
+			double printableWidth)
 		{
 			if (TryGetImageDimensions(node, out byte[] imageBytes, out double width, out double height))
 			{
@@ -329,26 +395,56 @@ namespace DocumentConverter.Converters
 						height *= ratio;
 					}
 
-					currentY += 8; // spacing before image
-					EnsureVerticalSpace(height, doc, ref page, ref gfx, ref currentY);
-
-					using (var imgStream = new MemoryStream(imageBytes))
+					double maxContentHeight = page.PageSize.Height - MarginTop - MarginBottom;
+					if (height > maxContentHeight)
 					{
-						XImage xImage = XImage.FromStream(imgStream);
-						gfx.DrawImage(xImage, MarginLeft, currentY, width, height);
+						double ratio = maxContentHeight / height;
+						height = maxContentHeight;
+						width *= ratio;
 					}
 
-					currentY += height + 8; // spacing after image
+					currentY += 8;
+					EnsureVerticalSpace(height, builder, ref page, ref currentY);
+
+					var rect = new PdfRectangle(
+						MarginLeft,
+						page.PageSize.Height - (currentY + height),
+						MarginLeft + width,
+						page.PageSize.Height - currentY);
+
+					AddImageToPage(page, imageBytes, rect);
+					currentY += height + 8;
 				}
 				catch (Exception ex)
 				{
-					var font = new XFont("Arial", 9, XFontStyleEx.Italic);
-					DrawParagraph($"[Image layout error: {ex.Message}]", font, doc, ref page, ref gfx, ref currentY, printableWidth);
+					DrawParagraph($"[Image layout error: {ex.Message}]", fonts.Italic, 9, builder, ref page, ref currentY, printableWidth);
 				}
 			}
 		}
 
-		private bool TryGetImageDimensions(HtmlNode node, out byte[] imageBytes, out double width, out double height)
+		private static bool AddImageToPage(PdfPageBuilder page, byte[] imageBytes, PdfRectangle placementRect)
+		{
+			if (imageBytes == null || imageBytes.Length < 4) return false;
+
+			// PNG signature: 89 50 4E 47
+			if (imageBytes.Length >= 8 &&
+				imageBytes[0] == 0x89 && imageBytes[1] == 0x50 && imageBytes[2] == 0x4E && imageBytes[3] == 0x47)
+			{
+				page.AddPng(imageBytes, placementRect);
+				return true;
+			}
+
+			// JPEG signature: FF D8 FF
+			if (imageBytes[0] == 0xFF && imageBytes[1] == 0xD8 && imageBytes[2] == 0xFF)
+			{
+				page.AddJpeg(imageBytes, placementRect);
+				return true;
+			}
+
+			return false;
+		}
+
+		private static bool TryGetImageDimensions(HtmlNode node, out byte[] imageBytes, out double width, out double height)
 		{
 			imageBytes = null;
 			width = 0;
@@ -359,7 +455,7 @@ namespace DocumentConverter.Converters
 
 			try
 			{
-				imageBytes = DocumentConverter.Helpers.ImageHelper.GetImageBytes(src);
+				imageBytes = ImageHelper.GetImageBytes(src);
 
 				if (imageBytes != null && imageBytes.Length > 0)
 				{
@@ -369,16 +465,16 @@ namespace DocumentConverter.Converters
 					string styleAttr = node.GetAttributeValue("style", "");
 					if (!string.IsNullOrEmpty(styleAttr))
 					{
-						var wMatch = Regex.Match(styleAttr, @"width\s*:\s*(?<val>\d+)px");
-						if (wMatch.Success) double.TryParse(wMatch.Groups["val"].Value, out width);
+						var wMatch = Regex.Match(styleAttr, @"width\s*:\s*(?<val>\d+)px", RegexOptions.IgnoreCase);
+						if (wMatch.Success) double.TryParse(wMatch.Groups["val"].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out width);
 
-						var hMatch = Regex.Match(styleAttr, @"height\s*:\s*(?<val>\d+)px");
-						if (hMatch.Success) double.TryParse(hMatch.Groups["val"].Value, out height);
+						var hMatch = Regex.Match(styleAttr, @"height\s*:\s*(?<val>\d+)px", RegexOptions.IgnoreCase);
+						if (hMatch.Success) double.TryParse(hMatch.Groups["val"].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out height);
 					}
 
 					if (width <= 0 || height <= 0)
 					{
-						if (DocumentConverter.Helpers.ImageHelper.TryGetImageDimensions(imageBytes, out int w, out int h))
+						if (ImageHelper.TryGetImageDimensions(imageBytes, out int w, out int h))
 						{
 							width = w;
 							height = h;
@@ -392,16 +488,19 @@ namespace DocumentConverter.Converters
 					return true;
 				}
 			}
-			catch { }
+			catch
+			{
+				// Ignore invalid image dimensions
+			}
 
 			return false;
 		}
 
-		private double GetImageHeightForCell(HtmlNode node, double cellWidth)
+		private static double GetImageHeightForCell(HtmlNode node, double cellWidth)
 		{
 			if (TryGetImageDimensions(node, out _, out double width, out double height))
 			{
-				if (width > cellWidth)
+				if (width > cellWidth && width > 0)
 				{
 					double ratio = cellWidth / width;
 					height *= ratio;
@@ -411,11 +510,11 @@ namespace DocumentConverter.Converters
 			return 0;
 		}
 
-		private void DrawImageInCell(HtmlNode node, XGraphics gfx, double x, ref double y, double cellWidth)
+		private static void DrawImageInCell(HtmlNode node, PdfPageBuilder page, double x, ref double y, double cellWidth)
 		{
 			if (TryGetImageDimensions(node, out byte[] imageBytes, out double width, out double height))
 			{
-				if (width > cellWidth)
+				if (width > cellWidth && width > 0)
 				{
 					double ratio = cellWidth / width;
 					width = cellWidth;
@@ -424,18 +523,42 @@ namespace DocumentConverter.Converters
 
 				try
 				{
-					using (var imgStream = new MemoryStream(imageBytes))
+					var rect = new PdfRectangle(
+						x,
+						page.PageSize.Height - (y + height),
+						x + width,
+						page.PageSize.Height - y);
+
+					if (AddImageToPage(page, imageBytes, rect))
 					{
-						XImage xImage = XImage.FromStream(imgStream);
-						gfx.DrawImage(xImage, x, y, width, height);
+						y += height + 4;
 					}
-					y += height + 4; // increment Y position in cell
 				}
-				catch { }
+				catch
+				{
+					// Skip unsupported image formats in cell
+				}
 			}
 		}
 
-		private List<string> WrapText(string text, XFont font, XGraphics gfx, double maxWidth)
+		private static double MeasureTextWidth(string text, ResolvedFont font, double fontSize, PdfPageBuilder page)
+		{
+			if (string.IsNullOrEmpty(text)) return 0;
+
+			try
+			{
+				var letters = page.MeasureText(text, fontSize, PdfPoint.Origin, font.Font);
+				if (letters == null || letters.Count == 0) return 0;
+				return letters[letters.Count - 1].EndBaseLine.X - letters[0].StartBaseLine.X;
+			}
+			catch
+			{
+				// Conservative character-width fallback
+				return text.Length * fontSize * 0.55;
+			}
+		}
+
+		private static List<string> WrapText(string text, ResolvedFont font, double fontSize, PdfPageBuilder page, double maxWidth)
 		{
 			var lines = new List<string>();
 			if (string.IsNullOrEmpty(text)) return lines;
@@ -448,24 +571,23 @@ namespace DocumentConverter.Converters
 			foreach (var word in words)
 			{
 				int prevLen = currentLine.Length;
-				if (prevLen > 0) currentLine.Append(" ");
+				if (prevLen > 0) currentLine.Append(' ');
 				currentLine.Append(word);
 
 				string testLine = currentLine.ToString();
-				double width = gfx.MeasureString(testLine, font).Width;
+				double width = MeasureTextWidth(testLine, font, fontSize, page);
 
 				if (width > maxWidth)
 				{
 					if (prevLen > 0)
 					{
-						currentLine.Length = prevLen; // backtrack
+						currentLine.Length = prevLen;
 						lines.Add(currentLine.ToString());
 						currentLine.Clear();
 						currentLine.Append(word);
 					}
 					else
 					{
-						// The word itself is longer than the printable width, force split it
 						lines.Add(word);
 						currentLine.Clear();
 					}
@@ -480,16 +602,66 @@ namespace DocumentConverter.Converters
 			return lines;
 		}
 
-		private void EnsureVerticalSpace(double heightNeeded, PdfDocument doc, ref PdfPage page, ref XGraphics gfx, ref double currentY)
+		private static void EnsureVerticalSpace(double heightNeeded, PdfDocumentBuilder builder, ref PdfPageBuilder page, ref double currentY)
 		{
-			double maxAvailableY = page.Height.Point - MarginBottom;
-			if (currentY + heightNeeded > maxAvailableY)
+			double maxAvailableY = page.PageSize.Height - MarginBottom;
+			if (currentY + heightNeeded > maxAvailableY && currentY > MarginTop)
 			{
-				// Create new page and reset Y
-				page = doc.AddPage();
-				gfx = XGraphics.FromPdfPage(page);
+				page = builder.AddPage(PageSize.A4);
 				currentY = MarginTop;
 			}
+		}
+
+		private static string SanitizeForFont(string text, ResolvedFont font)
+		{
+			if (string.IsNullOrEmpty(text)) return text;
+
+			if (font.IsTrueType)
+			{
+				return text;
+			}
+
+			// Standard14 built-in PDF fonts support WinAnsi (ASCII + basic Latin-1) only
+			var sb = new StringBuilder(text.Length);
+			foreach (char c in text)
+			{
+				if (c >= 0x20 && c <= 0x7E)
+				{
+					sb.Append(c);
+				}
+				else
+				{
+					switch (c)
+					{
+						case '\u2022': sb.Append('-'); break;
+						case '\u2013':
+						case '\u2014': sb.Append('-'); break;
+						case '\u2018':
+						case '\u2019': sb.Append('\''); break;
+						case '\u201C':
+						case '\u201D': sb.Append('"'); break;
+						case '\u00A0': sb.Append(' '); break;
+						case 'ğ': sb.Append('g'); break;
+						case 'Ğ': sb.Append('G'); break;
+						case 'ş': sb.Append('s'); break;
+						case 'Ş': sb.Append('S'); break;
+						case 'ı': sb.Append('i'); break;
+						case 'İ': sb.Append('I'); break;
+						default:
+							if (c >= 0xA0 && c <= 0xFF)
+							{
+								sb.Append(c);
+							}
+							else if (!char.IsControl(c))
+							{
+								sb.Append('?');
+							}
+							break;
+					}
+				}
+			}
+
+			return sb.ToString();
 		}
 	}
 }

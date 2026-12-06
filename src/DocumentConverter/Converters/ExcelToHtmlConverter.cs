@@ -2,58 +2,113 @@ namespace DocumentConverter.Converters
 {
 	using System;
 	using System.Collections.Generic;
+	using System.Globalization;
 	using System.IO;
+	using System.Linq;
 	using System.Security.Cryptography;
 	using System.Text;
 	using DocumentConverter.Abstractions;
+	using DocumentConverter.Helpers;
 	using DocumentConverter.Models;
-	using NPOI.HSSF.UserModel;
-	using NPOI.HSSF.Util;
-	using NPOI.SS.UserModel;
-	using NPOI.XSSF.UserModel;
+	using DocumentFormat.OpenXml.Packaging;
+	using DocumentFormat.OpenXml.Spreadsheet;
+	using ExcelDataReader;
+	using A = DocumentFormat.OpenXml.Drawing;
+	using Xdr = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
 	/// <summary>
-	/// Converts legacy (.xls) and modern (.xlsx) Excel documents to HTML format.
+	/// Converts legacy (.xls) and modern (.xlsx) Excel documents to HTML format using DocumentFormat.OpenXml and ExcelDataReader.
 	/// </summary>
 	public class ExcelToHtmlConverter : IDocumentConverter
 	{
 		private readonly bool _includeHtmlWrapper;
+
+		static ExcelToHtmlConverter()
+		{
+			try
+			{
+				Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+			}
+			catch
+			{
+				// Ignore if already registered
+			}
+		}
 
 		public ExcelToHtmlConverter(bool includeHtmlWrapper = false)
 		{
 			_includeHtmlWrapper = includeHtmlWrapper;
 		}
 
-		private static string GetPictureHash(byte[] rawBytes)
+		private sealed class CellModel
 		{
-			using (var sha = SHA1.Create())
+			public string Text { get; set; }
+			public string BackgroundColor { get; set; }
+			public string FontColor { get; set; }
+			public bool IsBold { get; set; }
+			public bool IsItalic { get; set; }
+			public bool IsUnderline { get; set; }
+			public double FontSize { get; set; }
+			public string FontFamily { get; set; }
+			public string Alignment { get; set; }
+		}
+
+		private sealed class MergedRange
+		{
+			public int FirstRow { get; set; }
+			public int LastRow { get; set; }
+			public int FirstColumn { get; set; }
+			public int LastColumn { get; set; }
+
+			public bool IsInRange(int row, int col)
 			{
-				return System.Convert.ToBase64String(sha.ComputeHash(rawBytes));
+				return row >= FirstRow && row <= LastRow && col >= FirstColumn && col <= LastColumn;
 			}
 		}
 
-		private class RowObject
+		private sealed class PictureModel
 		{
-			public int RowIndex { get; set; }
-			public RowObjectType Type { get; set; }
-			public string Text { get; set; }
-			public string Style { get; set; }
-			public byte[] PictureData { get; set; }
-			public string PictureMime { get; set; }
+			public byte[] Data { get; set; }
+			public string Mime { get; set; }
 			public string RawHash { get; set; }
-			public IRow Row { get; set; }
 		}
 
-		private enum RowObjectType
+		private sealed class SheetModel
 		{
-			Text,
-			Picture,
-			Data
+			public Dictionary<int, Dictionary<int, CellModel>> Rows { get; } = new Dictionary<int, Dictionary<int, CellModel>>();
+			public List<MergedRange> MergedRegions { get; } = new List<MergedRange>();
+			public Dictionary<string, PictureModel> Pictures { get; } = new Dictionary<string, PictureModel>();
+			public int LastRowNum { get; set; } = -1;
+			public int MaxCols { get; set; }
 		}
+
+		// Standard Excel 64-entry indexed color palette (RGB hex)
+		private static readonly string[] IndexedColorPalette =
+		{
+			"000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
+			"000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
+			"800000", "008000", "000080", "808000", "800080", "008080", "C0C0C0", "808080",
+			"9999FF", "993366", "FFFFCC", "CCFFFF", "660066", "FF8080", "0066CC", "CCCCFF",
+			"000080", "FF00FF", "FFFF00", "00FFFF", "800080", "800000", "008080", "0000FF",
+			"00CCFF", "CCFFFF", "CCFFCC", "FFFF99", "99CCFF", "FF99CC", "CC99FF", "FFCC99",
+			"3366FF", "33CCCC", "99CC00", "FFCC00", "FF9900", "FF6600", "666699", "969696",
+			"003366", "339966", "003300", "333300", "993300", "993366", "333399", "333333"
+		};
+
+		// Default Office theme colors
+		private static readonly string[] DefaultThemeColors =
+		{
+			"FFFFFF", "000000", "E7E6E6", "44546A", "4472C4", "ED7D31",
+			"A5A5A5", "FFC000", "5B9BD5", "70AD47", "0563C1", "954F72"
+		};
 
 		public Result<string> Convert(Stream stream)
 		{
-			var resourcesToClose = new System.Collections.Generic.List<object>();
+			if (stream == null)
+			{
+				return Result<string>.Failure("Excel conversion failed: Stream cannot be null.");
+			}
+
 			try
 			{
 				byte[] rawBytes;
@@ -63,427 +118,680 @@ namespace DocumentConverter.Converters
 					rawBytes = memoryStream.ToArray();
 				}
 
-				IWorkbook workbook;
-				try
+				if (rawBytes.Length < 4)
 				{
-					var ms = new MemoryStream(rawBytes);
-					resourcesToClose.Add(ms);
-					workbook = WorkbookFactory.Create(ms);
-					resourcesToClose.Add(workbook);
-				}
-				catch (Exception ex)
-				{
-					try
-					{
-						var poifs = new NPOI.POIFS.FileSystem.POIFSFileSystem(new MemoryStream(rawBytes));
-						resourcesToClose.Add(poifs);
-
-						string entryName = null;
-						if (poifs.Root.HasEntry("Workbook"))
-						{
-							entryName = "Workbook";
-						}
-						else if (poifs.Root.HasEntry("Book"))
-						{
-							entryName = "Book";
-						}
-						if (entryName != null)
-						{
-							byte[] workbookData;
-							using (var documentStream = poifs.CreateDocumentInputStream(entryName))
-							{
-								workbookData = new byte[documentStream.Length];
-								documentStream.Read(workbookData, 0, workbookData.Length);
-							}
-							byte[] cleanedData = CleanWorkbookStream(workbookData);
-							var cleanPoifs = new NPOI.POIFS.FileSystem.POIFSFileSystem();
-							resourcesToClose.Add(cleanPoifs);
-
-							cleanPoifs.CreateDocument(new MemoryStream(cleanedData), entryName);
-							CopyPoifsEntry(poifs, cleanPoifs, "\x05SummaryInformation");
-							CopyPoifsEntry(poifs, cleanPoifs, "\x05DocumentSummaryInformation");
-
-							var outputMs = new MemoryStream();
-							resourcesToClose.Add(outputMs);
-							cleanPoifs.WriteFileSystem(outputMs);
-							outputMs.Position = 0;
-
-							var hssfWorkbook = new HSSFWorkbook(outputMs);
-							resourcesToClose.Add(hssfWorkbook);
-							workbook = hssfWorkbook;
-						}
-						else
-						{
-							throw new Exception("Workbook entry not found in OLE2 container.", ex);
-						}
-					}
-					catch (Exception innerEx)
-					{
-						return Result<string>.Failure($"Excel conversion failed: {ex.Message} (Fallback cleanup failed: {innerEx.Message})");
-					}
+					return Result<string>.Failure("Excel conversion failed: Input stream is empty or invalid.");
 				}
 
-				StringBuilder htmlBuilder = new StringBuilder();
-
-				if (_includeHtmlWrapper)
+				List<SheetModel> sheets;
+				bool isZip = rawBytes[0] == 0x50 && rawBytes[1] == 0x4B && rawBytes[2] == 0x03 && rawBytes[3] == 0x04;
+				if (isZip)
 				{
-					htmlBuilder.AppendLine("<!DOCTYPE html>");
-					htmlBuilder.AppendLine("<html>");
-					htmlBuilder.AppendLine("<head>");
-					htmlBuilder.AppendLine("<meta charset=\"utf-8\" />");
-					htmlBuilder.AppendLine("<title>Converted Excel Document</title>");
-					htmlBuilder.AppendLine("<style>");
-					htmlBuilder.AppendLine("  body { font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; color: #334155; padding: 20px; max-width: 1200px; margin: 0 auto; }");
-					htmlBuilder.AppendLine("  h2 { color: #0f172a; font-size: 1.5rem; font-weight: 600; margin-top: 24px; margin-bottom: 12px; }");
-					htmlBuilder.AppendLine("  h3 { color: #1e293b; font-size: 1.2rem; font-weight: 600; margin-top: 20px; margin-bottom: 8px; }");
-					htmlBuilder.AppendLine("  p { line-height: 1.6; margin-bottom: 16px; }");
-					htmlBuilder.AppendLine("  table { border-collapse: collapse; width: auto; margin: 24px auto; min-width: 60%; box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.06); border-radius: 4px; overflow: hidden; }");
-					htmlBuilder.AppendLine("  th, td { padding: 12px 16px; min-width: 60px; vertical-align: middle; font-size: 0.9rem; border-bottom: 1px solid #e2e8f0; text-align: left; }");
-					htmlBuilder.AppendLine("  th { background-color: #f8fafc; font-weight: 600; color: #334155; border-bottom: 2px solid #cbd5e1; }");
-					htmlBuilder.AppendLine("  tr:last-child td { border-bottom: none; }");
-					htmlBuilder.AppendLine("  tr:hover td { background-color: #f8fafc; }");
-					htmlBuilder.AppendLine("</style>");
-					htmlBuilder.AppendLine("</head>");
-					htmlBuilder.AppendLine("<body>");
+					sheets = ReadXlsxWorkbook(rawBytes);
+				}
+				else
+				{
+					sheets = ReadXlsWorkbook(rawBytes);
 				}
 
-				DataFormatter dataFormatter = new DataFormatter();
-				HashSet<string> renderedPicHashes = new HashSet<string>();
-
-				for (int s = 0; s < workbook.NumberOfSheets; s++)
-				{
-					ISheet sheet = workbook.GetSheetAt(s);
-					if (sheet == null) continue;
-
-					int lastRowNum = sheet.LastRowNum;
-					if (lastRowNum < 0)
-					{
-						htmlBuilder.AppendLine("  <p><em>This sheet is empty.</em></p>");
-						continue;
-					}
-
-					// 1. Extract drawing pictures for this sheet
-					var sheetPictures = GetSheetPictures(sheet);
-
-					// Find max columns to keep table structure grid uniform
-					int maxCols = 0;
-					for (int r = 0; r <= lastRowNum; r++)
-					{
-						IRow row = sheet.GetRow(r);
-						if (row != null && row.LastCellNum > maxCols)
-						{
-							maxCols = row.LastCellNum;
-						}
-					}
-
-					// Find active row indices
-					var activeRows = new List<int>();
-					for (int r = 0; r <= lastRowNum; r++)
-					{
-						if (IsRowNeeded(sheet, r, maxCols))
-						{
-							activeRows.Add(r);
-						}
-					}
-
-					if (activeRows.Count == 0)
-					{
-						htmlBuilder.AppendLine("  <p><em>This sheet is empty.</em></p>");
-						continue;
-					}
-
-					// Find active columns range [minCol, maxCol]
-					int minCol = maxCols;
-					int maxCol = 0;
-					foreach (int r in activeRows)
-					{
-						IRow row = sheet.GetRow(r);
-						if (row == null) continue;
-						for (int c = 0; c < maxCols; c++)
-						{
-							ICell cell = row.GetCell(c);
-							if (cell != null && !string.IsNullOrWhiteSpace(cell.ToString()))
-							{
-								if (c < minCol) minCol = c;
-								if (c > maxCol) maxCol = c;
-							}
-						}
-					}
-
-					if (minCol > maxCol)
-					{
-						htmlBuilder.AppendLine("  <p><em>This sheet is empty.</em></p>");
-						continue;
-					}
-
-					int numMerged = sheet.NumMergedRegions;
-
-					// Render table
-					htmlBuilder.AppendLine("  <table>");
-					foreach (int r in activeRows)
-					{
-						IRow row = sheet.GetRow(r);
-						htmlBuilder.AppendLine("    <tr>");
-
-						// Check if this row has exactly one non-empty cell
-						int cellCount = 0;
-						ICell singleCell = null;
-						int singleCellCol = -1;
-						if (row != null)
-						{
-							for (int c = minCol; c <= maxCol; c++)
-							{
-								ICell cell = row.GetCell(c);
-								if (cell != null && !string.IsNullOrWhiteSpace(cell.ToString()))
-								{
-									cellCount++;
-									singleCell = cell;
-									singleCellCol = c;
-								}
-							}
-						}
-
-						// Check if the single cell is part of any merged region
-						bool isSingleCellMerged = false;
-						if (cellCount == 1 && singleCell != null)
-						{
-							for (int i = 0; i < numMerged; i++)
-							{
-								var region = sheet.GetMergedRegion(i);
-								if (region.IsInRange(r, singleCellCol))
-								{
-									isSingleCellMerged = true;
-									break;
-								}
-							}
-						}
-
-						if (cellCount == 1 && singleCell != null && !isSingleCellMerged)
-						{
-							// Render empty cells for columns before singleCellCol
-							for (int c = minCol; c < singleCellCol; c++)
-							{
-								htmlBuilder.AppendLine("      <td></td>");
-							}
-
-							string cellText = dataFormatter.FormatCellValue(singleCell);
-							string encodedText = SafeHtmlEncode(cellText);
-							int colSpan = maxCol - singleCellCol + 1;
-							string spans = colSpan > 1 ? $" colspan=\"{colSpan}\"" : "";
-
-							string bgStyle = GetCellBackgroundColor(singleCell);
-							string fontStyle = GetCellFontStyle(singleCell);
-							string alignStyle = GetCellAlignment(singleCell);
-
-							List<string> styles = new List<string>();
-							if (!string.IsNullOrEmpty(bgStyle)) styles.Add(bgStyle);
-							if (!string.IsNullOrEmpty(fontStyle)) styles.Add(fontStyle);
-							if (!string.IsNullOrEmpty(alignStyle)) styles.Add(alignStyle);
-
-							string styleAttr = styles.Count > 0 ? $" style=\"{string.Join(" ", styles)}\"" : "";
-							htmlBuilder.AppendLine($"      <td{spans}{styleAttr}>{encodedText}</td>");
-						}
-						else
-						{
-							for (int c = minCol; c <= maxCol; c++)
-							{
-								if (GetMergedCellInfo(sheet, activeRows, minCol, maxCol, r, c, out int rowSpan, out int colSpan, out bool isTopLeft))
-								{
-									if (!isTopLeft)
-									{
-										continue;
-									}
-								}
-
-								ICell cell = row?.GetCell(c);
-								string cellText = cell != null ? dataFormatter.FormatCellValue(cell) : string.Empty;
-								string encodedText = SafeHtmlEncode(cellText);
-
-								string spans = "";
-								if (rowSpan > 1) spans += $" rowspan=\"{rowSpan}\"";
-								if (colSpan > 1) spans += $" colspan=\"{colSpan}\"";
-
-								string bgStyle = GetCellBackgroundColor(cell);
-								string fontStyle = GetCellFontStyle(cell);
-								string alignStyle = GetCellAlignment(cell);
-
-								List<string> styles = new List<string>();
-								if (!string.IsNullOrEmpty(bgStyle)) styles.Add(bgStyle);
-								if (!string.IsNullOrEmpty(fontStyle)) styles.Add(fontStyle);
-								if (!string.IsNullOrEmpty(alignStyle)) styles.Add(alignStyle);
-
-								string styleAttr = styles.Count > 0 ? $" style=\"{string.Join(" ", styles)}\"" : "";
-								htmlBuilder.AppendLine($"      <td{spans}{styleAttr}>{encodedText}</td>");
-							}
-						}
-
-						htmlBuilder.AppendLine("    </tr>");
-					}
-					htmlBuilder.AppendLine("  </table>");
-
-					// Render sheet pictures at the bottom of the table
-					if (sheetPictures != null && sheetPictures.Count > 0)
-					{
-						foreach (var pic in sheetPictures.Values)
-						{
-							if (!renderedPicHashes.Contains(pic.RawHash))
-							{
-								string base64 = System.Convert.ToBase64String(pic.Data);
-								htmlBuilder.AppendLine($"  <div style=\"text-align: center; margin: 24px 0;\">");
-								htmlBuilder.AppendLine($"    <img src=\"data:{pic.Mime};base64,{base64}\" style=\"max-width: 100%; height: auto; display: inline-block;\" />");
-								htmlBuilder.AppendLine($"  </div>");
-								renderedPicHashes.Add(pic.RawHash);
-							}
-						}
-					}
-				}
-
-				if (_includeHtmlWrapper)
-				{
-					htmlBuilder.AppendLine("</body>");
-					htmlBuilder.AppendLine("</html>");
-				}
-
-				return Result<string>.Success(htmlBuilder.ToString());
+				return Result<string>.Success(RenderSheetsToHtml(sheets));
 			}
 			catch (Exception ex)
 			{
 				return Result<string>.Failure($"Excel conversion failed: {ex.Message}");
 			}
-			finally
+		}
+
+		private List<SheetModel> ReadXlsxWorkbook(byte[] rawBytes)
+		{
+			var sheets = new List<SheetModel>();
+
+			using (var ms = new MemoryStream(rawBytes))
+			using (var doc = SpreadsheetDocument.Open(ms, false))
 			{
-				foreach (var res in resourcesToClose)
+				var workbookPart = doc.WorkbookPart;
+				if (workbookPart?.Workbook?.Sheets == null)
 				{
-					if (res == null) continue;
-					try
+					return sheets;
+				}
+
+				var sharedStrings = ReadSharedStrings(workbookPart);
+				var stylesheet = workbookPart.WorkbookStylesPart?.Stylesheet;
+				var themeColors = ReadThemeColors(workbookPart);
+				var customNumFmts = ReadCustomNumberFormats(stylesheet);
+
+				foreach (var sheet in workbookPart.Workbook.Sheets.Elements<Sheet>())
+				{
+					string relId = sheet.Id?.Value;
+					if (string.IsNullOrEmpty(relId)) continue;
+
+					if (!(workbookPart.GetPartById(relId) is WorksheetPart wsPart) || wsPart.Worksheet == null)
 					{
-						if (res is IDisposable disp)
-						{
-							disp.Dispose();
-						}
-						else
-						{
-							var closeMethod = res.GetType().GetMethod("Close");
-							closeMethod?.Invoke(res, null);
-						}
+						continue;
 					}
-					catch { }
-				}
-			}
-		}
 
-		private static string SafeHtmlEncode(string text)
-		{
-			if (string.IsNullOrEmpty(text)) return text;
-			return text.Replace("&", "&amp;")
-					   .Replace("<", "&lt;")
-					   .Replace(">", "&gt;")
-					   .Replace("\"", "&quot;")
-					   .Replace("'", "&#39;");
-		}
+					var model = new SheetModel();
 
-		private bool IsCellInvisible(ICell cell)
-		{
-			if (cell == null) return true;
-			if (string.IsNullOrWhiteSpace(cell.ToString())) return true;
-
-			var style = cell.CellStyle;
-			if (style == null) return false;
-
-			var font = cell.Sheet.Workbook.GetFontAt(style.FontIndex);
-			if (font == null) return false;
-
-			string fontColor = GetFontColor(font, cell.Sheet.Workbook);
-			if (fontColor == null) return false;
-
-			if (fontColor.Equals("#FFFFFF", StringComparison.OrdinalIgnoreCase))
-			{
-				string bgColor = GetCellBackgroundColor(cell);
-				if (bgColor == null || bgColor.IndexOf("#FFFFFF", StringComparison.OrdinalIgnoreCase) >= 0)
-				{
-					return true;
-				}
-			}
-
-			return false;
-		}
-
-		private bool IsRowNeeded(ISheet sheet, int rowIdx, int maxCols)
-		{
-			IRow row = sheet.GetRow(rowIdx);
-			if (row == null) return false;
-
-			bool hasVisibleContent = false;
-
-			// Check if there are any cells with text in this row
-			for (int c = 0; c < maxCols; c++)
-			{
-				ICell cell = row.GetCell(c);
-				if (cell != null && !string.IsNullOrWhiteSpace(cell.ToString()))
-				{
-					if (!IsCellInvisible(cell))
+					// 1. Merged cells
+					var mergeCells = wsPart.Worksheet.Elements<MergeCells>().FirstOrDefault();
+					if (mergeCells != null)
 					{
-						hasVisibleContent = true;
-						break;
-					}
-				}
-			}
-
-			if (hasVisibleContent) return true;
-
-			// Check if this row is part of any non-empty merged region
-			int numMerged = sheet.NumMergedRegions;
-			for (int i = 0; i < numMerged; i++)
-			{
-				var region = sheet.GetMergedRegion(i);
-				if (rowIdx >= region.FirstRow && rowIdx <= region.LastRow)
-				{
-					ICell topLeftCell = sheet.GetRow(region.FirstRow)?.GetCell(region.FirstColumn);
-					if (topLeftCell != null && !string.IsNullOrWhiteSpace(topLeftCell.ToString()))
-					{
-						if (!IsCellInvisible(topLeftCell))
+						foreach (var mc in mergeCells.Elements<MergeCell>())
 						{
-							return true;
+							if (TryParseMergeReference(mc.Reference?.Value, out MergedRange range))
+							{
+								model.MergedRegions.Add(range);
+								if (range.LastRow > model.LastRowNum) model.LastRowNum = range.LastRow;
+								if (range.LastColumn + 1 > model.MaxCols) model.MaxCols = range.LastColumn + 1;
+							}
 						}
 					}
+
+					// 2. Rows and cells
+					var sheetData = wsPart.Worksheet.Elements<SheetData>().FirstOrDefault();
+					if (sheetData != null)
+					{
+						int autoRowIndex = 0;
+						foreach (var row in sheetData.Elements<Row>())
+						{
+							int rIdx = row.RowIndex != null ? (int)row.RowIndex.Value - 1 : autoRowIndex;
+							autoRowIndex = rIdx + 1;
+							if (rIdx < 0) continue;
+
+							var rowDict = new Dictionary<int, CellModel>();
+							int autoColIndex = 0;
+
+							foreach (var cell in row.Elements<Cell>())
+							{
+								int cIdx = autoColIndex;
+								if (!string.IsNullOrEmpty(cell.CellReference?.Value) &&
+									TryParseCellReference(cell.CellReference.Value, out _, out int parsedCol))
+								{
+									cIdx = parsedCol;
+								}
+								autoColIndex = cIdx + 1;
+								if (cIdx < 0) continue;
+
+								var cellModel = ExtractXlsxCell(cell, sharedStrings, stylesheet, themeColors, customNumFmts);
+								rowDict[cIdx] = cellModel;
+
+								if (cIdx + 1 > model.MaxCols) model.MaxCols = cIdx + 1;
+							}
+
+							if (rowDict.Count > 0)
+							{
+								model.Rows[rIdx] = rowDict;
+								if (rIdx > model.LastRowNum) model.LastRowNum = rIdx;
+							}
+						}
+					}
+
+					// 3. Drawings / embedded pictures
+					ExtractXlsxPictures(wsPart, model.Pictures);
+
+					sheets.Add(model);
 				}
 			}
 
-			return false;
+			return sheets;
 		}
 
-		private Dictionary<string, (byte[] Data, string Mime, string RawHash)> GetSheetPictures(ISheet sheet)
+		private List<SheetModel> ReadXlsWorkbook(byte[] rawBytes)
 		{
-			var dict = new Dictionary<string, (byte[] Data, string Mime, string RawHash)>();
+			var sheets = new List<SheetModel>();
+
+			using (var ms = new MemoryStream(rawBytes))
+			using (var reader = ExcelReaderFactory.CreateBinaryReader(ms))
+			{
+				do
+				{
+					var model = new SheetModel();
+
+					var mergeCells = reader.MergeCells;
+					if (mergeCells != null)
+					{
+						foreach (var mc in mergeCells)
+						{
+							var range = new MergedRange
+							{
+								FirstRow = mc.FromRow,
+								LastRow = mc.ToRow,
+								FirstColumn = mc.FromColumn,
+								LastColumn = mc.ToColumn
+							};
+							model.MergedRegions.Add(range);
+							if (range.LastRow > model.LastRowNum) model.LastRowNum = range.LastRow;
+							if (range.LastColumn + 1 > model.MaxCols) model.MaxCols = range.LastColumn + 1;
+						}
+					}
+
+					int rowIndex = 0;
+					while (reader.Read())
+					{
+						int fieldCount = reader.FieldCount;
+						if (fieldCount > model.MaxCols) model.MaxCols = fieldCount;
+
+						var rowDict = new Dictionary<int, CellModel>();
+						for (int c = 0; c < fieldCount; c++)
+						{
+							object val = reader.GetValue(c);
+							if (val == null || val == DBNull.Value) continue;
+
+							string formatted = FormatXlsValue(val, reader.GetNumberFormatString(c));
+							string align = null;
+							try
+							{
+								var style = reader.GetCellStyle(c);
+								if (style != null)
+								{
+									switch (style.HorizontalAlignment)
+									{
+										case ExcelDataReader.HorizontalAlignment.Center:
+										case ExcelDataReader.HorizontalAlignment.CenteredAcrossSelection:
+											align = "text-align: center;";
+											break;
+										case ExcelDataReader.HorizontalAlignment.Right:
+											align = "text-align: right;";
+											break;
+										case ExcelDataReader.HorizontalAlignment.Justified:
+										case ExcelDataReader.HorizontalAlignment.Distributed:
+											align = "text-align: justify;";
+											break;
+										case ExcelDataReader.HorizontalAlignment.Left:
+											align = "text-align: left;";
+											break;
+									}
+								}
+							}
+							catch
+							{
+								// Ignore optional cell style retrieval issues
+							}
+
+							rowDict[c] = new CellModel
+							{
+								Text = formatted,
+								Alignment = align
+							};
+						}
+
+						if (rowDict.Count > 0)
+						{
+							model.Rows[rowIndex] = rowDict;
+							if (rowIndex > model.LastRowNum) model.LastRowNum = rowIndex;
+						}
+
+						rowIndex++;
+					}
+
+					sheets.Add(model);
+				}
+				while (reader.NextResult());
+			}
+
+			return sheets;
+		}
+
+		private static string FormatXlsValue(object value, string numberFormat)
+		{
+			if (value == null || value == DBNull.Value) return string.Empty;
+
+			if (value is DateTime dt)
+			{
+				if (dt.TimeOfDay == TimeSpan.Zero)
+				{
+					return dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+				}
+				return dt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+			}
+
+			if (value is double d)
+			{
+				if (!string.IsNullOrEmpty(numberFormat) && numberFormat.IndexOf('%') >= 0)
+				{
+					return FormatPercentage(d, numberFormat);
+				}
+				return d.ToString(CultureInfo.InvariantCulture);
+			}
+
+			if (value is bool b)
+			{
+				return b ? "TRUE" : "FALSE";
+			}
+
+			return System.Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
+		}
+
+		private static List<string> ReadSharedStrings(WorkbookPart workbookPart)
+		{
+			var result = new List<string>();
+			var sst = workbookPart.SharedStringTablePart?.SharedStringTable;
+			if (sst == null) return result;
+
+			foreach (var item in sst.Elements<SharedStringItem>())
+			{
+				result.Add(item.InnerText ?? string.Empty);
+			}
+			return result;
+		}
+
+		private static string[] ReadThemeColors(WorkbookPart workbookPart)
+		{
+			var colors = (string[])DefaultThemeColors.Clone();
 			try
 			{
-				if (sheet is HSSFSheet hssfSheet)
+				var colorScheme = workbookPart.ThemePart?.Theme?.ThemeElements?.ColorScheme;
+				if (colorScheme == null) return colors;
+
+				string ExtractSchemeColor(A.Color2Type schemeColor)
 				{
-					var patriarch = hssfSheet.DrawingPatriarch as HSSFPatriarch;
-					if (patriarch != null)
+					if (schemeColor == null) return null;
+					string rgb = schemeColor.RgbColorModelHex?.Val?.Value;
+					if (!string.IsNullOrEmpty(rgb)) return rgb;
+					return schemeColor.SystemColor?.LastColor?.Value;
+				}
+
+				string[] extracted =
+				{
+					ExtractSchemeColor(colorScheme.Light1Color),
+					ExtractSchemeColor(colorScheme.Dark1Color),
+					ExtractSchemeColor(colorScheme.Light2Color),
+					ExtractSchemeColor(colorScheme.Dark2Color),
+					ExtractSchemeColor(colorScheme.Accent1Color),
+					ExtractSchemeColor(colorScheme.Accent2Color),
+					ExtractSchemeColor(colorScheme.Accent3Color),
+					ExtractSchemeColor(colorScheme.Accent4Color),
+					ExtractSchemeColor(colorScheme.Accent5Color),
+					ExtractSchemeColor(colorScheme.Accent6Color),
+					ExtractSchemeColor(colorScheme.Hyperlink),
+					ExtractSchemeColor(colorScheme.FollowedHyperlinkColor)
+				};
+
+				for (int i = 0; i < extracted.Length && i < colors.Length; i++)
+				{
+					if (!string.IsNullOrEmpty(extracted[i]))
 					{
-						var shapes = patriarch.GetShapes();
-						if (shapes != null)
+						colors[i] = extracted[i];
+					}
+				}
+			}
+			catch
+			{
+				// Fallback to default Office theme colors
+			}
+			return colors;
+		}
+
+		private static Dictionary<uint, string> ReadCustomNumberFormats(Stylesheet stylesheet)
+		{
+			var dict = new Dictionary<uint, string>();
+			var numFmts = stylesheet?.NumberingFormats;
+			if (numFmts == null) return dict;
+
+			foreach (var nf in numFmts.Elements<NumberingFormat>())
+			{
+				if (nf.NumberFormatId != null && nf.FormatCode != null)
+				{
+					dict[nf.NumberFormatId.Value] = nf.FormatCode.Value;
+				}
+			}
+			return dict;
+		}
+
+		private static CellModel ExtractXlsxCell(
+			Cell cell,
+			List<string> sharedStrings,
+			Stylesheet stylesheet,
+			string[] themeColors,
+			Dictionary<uint, string> customNumFmts)
+		{
+			var model = new CellModel();
+
+			CellFormat cellFormat = null;
+			if (cell.StyleIndex != null && stylesheet?.CellFormats != null)
+			{
+				int idx = (int)cell.StyleIndex.Value;
+				if (idx >= 0 && idx < stylesheet.CellFormats.ChildElements.Count)
+				{
+					cellFormat = stylesheet.CellFormats.ChildElements[idx] as CellFormat;
+				}
+			}
+
+			// Extract value
+			model.Text = ExtractXlsxCellValue(cell, sharedStrings, cellFormat, customNumFmts);
+
+			// Extract styles
+			if (cellFormat != null && stylesheet != null)
+			{
+				// Fill / background color
+				if (cellFormat.FillId != null && stylesheet.Fills != null)
+				{
+					int fillIdx = (int)cellFormat.FillId.Value;
+					if (fillIdx >= 0 && fillIdx < stylesheet.Fills.ChildElements.Count)
+					{
+						var fill = stylesheet.Fills.ChildElements[fillIdx] as Fill;
+						var patternFill = fill?.PatternFill;
+						if (patternFill != null && patternFill.PatternType != null && patternFill.PatternType.Value != PatternValues.None)
 						{
-							foreach (var shape in shapes)
+							string bgHex = ResolveColorHex(patternFill.ForegroundColor, themeColors);
+							if (!string.IsNullOrEmpty(bgHex))
 							{
-								ExtractHSSFPictures(shape, dict, hssfSheet.Workbook);
+								model.BackgroundColor = bgHex;
 							}
 						}
 					}
 				}
-				else if (sheet is XSSFSheet xssfSheet)
+
+				// Font
+				if (cellFormat.FontId != null && stylesheet.Fonts != null)
 				{
-					var patriarch = xssfSheet.DrawingPatriarch as XSSFDrawing;
-					if (patriarch != null)
+					int fontIdx = (int)cellFormat.FontId.Value;
+					if (fontIdx >= 0 && fontIdx < stylesheet.Fonts.ChildElements.Count)
 					{
-						var shapes = patriarch.GetShapes();
-						if (shapes != null)
+						var font = stylesheet.Fonts.ChildElements[fontIdx] as Font;
+						if (font != null)
 						{
-							foreach (var shape in shapes)
+							model.IsBold = font.Bold != null && (font.Bold.Val == null || font.Bold.Val.Value);
+							model.IsItalic = font.Italic != null && (font.Italic.Val == null || font.Italic.Val.Value);
+							model.IsUnderline = font.Underline != null && (font.Underline.Val == null || font.Underline.Val.Value != UnderlineValues.None);
+							if (font.FontSize?.Val != null)
 							{
-								ExtractXSSFPictures(shape, dict);
+								model.FontSize = font.FontSize.Val.Value;
 							}
+							model.FontFamily = font.FontName?.Val?.Value;
+							model.FontColor = ResolveColorHex(font.Color, themeColors);
+						}
+					}
+				}
+
+				// Horizontal alignment
+				var hAlign = cellFormat.Alignment?.Horizontal?.Value;
+				if (hAlign == HorizontalAlignmentValues.Center || hAlign == HorizontalAlignmentValues.CenterContinuous)
+				{
+					model.Alignment = "text-align: center;";
+				}
+				else if (hAlign == HorizontalAlignmentValues.Right)
+				{
+					model.Alignment = "text-align: right;";
+				}
+				else if (hAlign == HorizontalAlignmentValues.Justify || hAlign == HorizontalAlignmentValues.Distributed)
+				{
+					model.Alignment = "text-align: justify;";
+				}
+				else if (hAlign == HorizontalAlignmentValues.Left)
+				{
+					model.Alignment = "text-align: left;";
+				}
+			}
+
+			return model;
+		}
+
+		private static string ExtractXlsxCellValue(
+			Cell cell,
+			List<string> sharedStrings,
+			CellFormat cellFormat,
+			Dictionary<uint, string> customNumFmts)
+		{
+			if (cell.DataType != null)
+			{
+				var dt = cell.DataType.Value;
+				if (dt == CellValues.SharedString)
+				{
+					if (int.TryParse(cell.CellValue?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ssIdx) &&
+						ssIdx >= 0 && ssIdx < sharedStrings.Count)
+					{
+						return sharedStrings[ssIdx];
+					}
+					return string.Empty;
+				}
+				if (dt == CellValues.InlineString)
+				{
+					return cell.InlineString?.Text?.Text ?? cell.InlineString?.InnerText ?? string.Empty;
+				}
+				if (dt == CellValues.Boolean)
+				{
+					return cell.CellValue?.Text == "1" ? "TRUE" : "FALSE";
+				}
+				if (dt == CellValues.String || dt == CellValues.Error || dt == CellValues.Date)
+				{
+					return cell.CellValue?.Text ?? string.Empty;
+				}
+			}
+
+			string raw = cell.CellValue?.Text;
+			if (string.IsNullOrEmpty(raw))
+			{
+				return string.Empty;
+			}
+
+			if (double.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out double num))
+			{
+				if (cellFormat?.NumberFormatId != null)
+				{
+					uint fmtId = cellFormat.NumberFormatId.Value;
+					if (IsDateNumberFormat(fmtId, customNumFmts))
+					{
+						try
+						{
+							DateTime dt = DateTime.FromOADate(num);
+							return dt.TimeOfDay == TimeSpan.Zero
+								? dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+								: dt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+						}
+						catch
+						{
+							// Fallback to numeric representation
+						}
+					}
+
+					if (fmtId == 9)
+					{
+						return (num * 100.0).ToString("0", CultureInfo.InvariantCulture) + "%";
+					}
+					if (fmtId == 10)
+					{
+						return (num * 100.0).ToString("0.00", CultureInfo.InvariantCulture) + "%";
+					}
+					if (customNumFmts.TryGetValue(fmtId, out string customFmt) &&
+						!string.IsNullOrEmpty(customFmt) &&
+						customFmt.IndexOf('%') >= 0)
+					{
+						return FormatPercentage(num, customFmt);
+					}
+				}
+				return num.ToString(CultureInfo.InvariantCulture);
+			}
+
+			return raw;
+		}
+
+		private static bool IsDateNumberFormat(uint numFmtId, Dictionary<uint, string> customNumFmts)
+		{
+			// Standard Excel built-in date/time format IDs
+			if ((numFmtId >= 14 && numFmtId <= 22) || (numFmtId >= 45 && numFmtId <= 47))
+			{
+				return true;
+			}
+
+			if (customNumFmts.TryGetValue(numFmtId, out string fmt) && !string.IsNullOrEmpty(fmt))
+			{
+				// Strip quoted literals and bracketed locale/color tokens before inspecting
+				var sb = new StringBuilder(fmt.Length);
+				bool inQuotes = false;
+				bool inBrackets = false;
+				for (int i = 0; i < fmt.Length; i++)
+				{
+					char ch = fmt[i];
+					if (ch == '"') { inQuotes = !inQuotes; continue; }
+					if (inQuotes) continue;
+					if (ch == '[') { inBrackets = true; continue; }
+					if (ch == ']') { inBrackets = false; continue; }
+					if (inBrackets) continue;
+					sb.Append(char.ToLowerInvariant(ch));
+				}
+
+				string clean = sb.ToString();
+				return clean.IndexOf('y') >= 0 || clean.IndexOf('d') >= 0 ||
+					   clean.IndexOf('h') >= 0 || clean.IndexOf("mm") >= 0;
+			}
+
+			return false;
+		}
+
+		private static string FormatPercentage(double num, string formatString)
+		{
+			int dotIdx = formatString.IndexOf('.');
+			int pctIdx = formatString.IndexOf('%');
+			int decimals = 0;
+			if (dotIdx >= 0 && pctIdx > dotIdx)
+			{
+				for (int i = dotIdx + 1; i < pctIdx; i++)
+				{
+					if (formatString[i] == '0' || formatString[i] == '#')
+					{
+						decimals++;
+					}
+				}
+			}
+
+			string fmt = decimals > 0 ? "0." + new string('0', decimals) : "0";
+			return (num * 100.0).ToString(fmt, CultureInfo.InvariantCulture) + "%";
+		}
+
+		private static string ResolveColorHex(ColorType color, string[] themeColors)
+		{
+			if (color == null || (color.Auto != null && color.Auto.Value))
+			{
+				return null;
+			}
+
+			if (color.Rgb != null && !string.IsNullOrEmpty(color.Rgb.Value))
+			{
+				string rgb = color.Rgb.Value.Trim();
+				if (rgb.Length == 8)
+				{
+					return $"#{rgb.Substring(2)}";
+				}
+				if (rgb.Length == 6)
+				{
+					return $"#{rgb}";
+				}
+			}
+
+			if (color.Theme != null)
+			{
+				int themeIdx = (int)color.Theme.Value;
+				if (themeIdx >= 0 && themeIdx < themeColors.Length)
+				{
+					string baseHex = themeColors[themeIdx];
+					if (color.Tint != null && Math.Abs(color.Tint.Value) > 0.0001)
+					{
+						baseHex = ApplyTint(baseHex, color.Tint.Value);
+					}
+					return $"#{baseHex}";
+				}
+			}
+
+			if (color.Indexed != null)
+			{
+				int idx = (int)color.Indexed.Value;
+				if (idx >= 0 && idx < IndexedColorPalette.Length)
+				{
+					return $"#{IndexedColorPalette[idx]}";
+				}
+			}
+
+			return null;
+		}
+
+		private static string ApplyTint(string hexRgb, double tint)
+		{
+			if (string.IsNullOrEmpty(hexRgb) || hexRgb.Length != 6) return hexRgb;
+			try
+			{
+				int r = System.Convert.ToInt32(hexRgb.Substring(0, 2), 16);
+				int g = System.Convert.ToInt32(hexRgb.Substring(2, 2), 16);
+				int b = System.Convert.ToInt32(hexRgb.Substring(4, 2), 16);
+
+				if (tint < 0)
+				{
+					double factor = 1.0 + tint;
+					r = (int)Math.Round(r * factor);
+					g = (int)Math.Round(g * factor);
+					b = (int)Math.Round(b * factor);
+				}
+				else
+				{
+					r = (int)Math.Round(r * (1.0 - tint) + 255.0 * tint);
+					g = (int)Math.Round(g * (1.0 - tint) + 255.0 * tint);
+					b = (int)Math.Round(b * (1.0 - tint) + 255.0 * tint);
+				}
+
+				r = Math.Max(0, Math.Min(255, r));
+				g = Math.Max(0, Math.Min(255, g));
+				b = Math.Max(0, Math.Min(255, b));
+				return $"{r:X2}{g:X2}{b:X2}";
+			}
+			catch
+			{
+				return hexRgb;
+			}
+		}
+
+		private static void ExtractXlsxPictures(WorksheetPart wsPart, Dictionary<string, PictureModel> dict)
+		{
+			try
+			{
+				var drawingsPart = wsPart.DrawingsPart;
+				if (drawingsPart?.WorksheetDrawing == null) return;
+
+				int fallbackIndex = 0;
+				foreach (var element in drawingsPart.WorksheetDrawing.ChildElements)
+				{
+					int r = fallbackIndex++;
+					int c = 0;
+					A.Blip blip = null;
+
+					if (element is Xdr.TwoCellAnchor twoCell)
+					{
+						if (int.TryParse(twoCell.FromMarker?.RowId?.Text, out int rowVal)) r = rowVal;
+						if (int.TryParse(twoCell.FromMarker?.ColumnId?.Text, out int colVal)) c = colVal;
+						blip = twoCell.Descendants<A.Blip>().FirstOrDefault();
+					}
+					else if (element is Xdr.OneCellAnchor oneCell)
+					{
+						if (int.TryParse(oneCell.FromMarker?.RowId?.Text, out int rowVal)) r = rowVal;
+						if (int.TryParse(oneCell.FromMarker?.ColumnId?.Text, out int colVal)) c = colVal;
+						blip = oneCell.Descendants<A.Blip>().FirstOrDefault();
+					}
+					else if (element is Xdr.AbsoluteAnchor absAnchor)
+					{
+						blip = absAnchor.Descendants<A.Blip>().FirstOrDefault();
+					}
+
+					string relId = blip?.Embed?.Value;
+					if (string.IsNullOrEmpty(relId)) continue;
+
+					if (drawingsPart.TryGetPartById(relId, out OpenXmlPart part) && part is ImagePart imagePart)
+					{
+						using (var imgStream = imagePart.GetStream(FileMode.Open, FileAccess.Read))
+						using (var ms = new MemoryStream())
+						{
+							imgStream.CopyTo(ms);
+							byte[] rawBytes = ms.ToArray();
+							if (rawBytes.Length == 0) continue;
+
+							string ext = Path.GetExtension(imagePart.Uri.OriginalString)?.TrimStart('.');
+							if (string.IsNullOrEmpty(ext)) ext = "png";
+
+							byte[] processed = ImageHelper.ProcessImage(rawBytes, ext, out string mime);
+							dict[$"{r}_{c}"] = new PictureModel
+							{
+								Data = processed,
+								Mime = mime,
+								RawHash = GetPictureHash(rawBytes)
+							};
 						}
 					}
 				}
@@ -492,126 +800,248 @@ namespace DocumentConverter.Converters
 			{
 				// Ignore drawing extraction failures
 			}
-			return dict;
 		}
 
-		private (byte[] Data, string Mime) ProcessPictureData(byte[] rawData, PictureType type)
+		private string RenderSheetsToHtml(List<SheetModel> sheets)
 		{
-			string ext = GetExtensionFromType(type);
-			string mime;
-			byte[] processedData = DocumentConverter.Helpers.ImageHelper.ProcessImage(rawData, ext, out mime);
-			return (processedData, mime);
-		}
+			var htmlBuilder = new StringBuilder();
 
-		private void ExtractHSSFPictures(HSSFShape shape, Dictionary<string, (byte[] Data, string Mime, string RawHash)> dict, IWorkbook workbook)
-		{
-			if (shape is HSSFPicture picture && !(shape is HSSFObjectData))
+			if (_includeHtmlWrapper)
 			{
-				var anchor = picture.ClientAnchor;
-				if (anchor != null)
-				{
-					int r = anchor.Row1;
-					int c = anchor.Col1;
-					byte[] rawBytes = picture.PictureData.Data;
-					var processed = ProcessPictureData(rawBytes, picture.PictureData.PictureType);
-					string rawHash = GetPictureHash(rawBytes);
-					dict[$"{r}_{c}"] = (processed.Data, processed.Mime, rawHash);
-				}
+				htmlBuilder.AppendLine("<!DOCTYPE html>");
+				htmlBuilder.AppendLine("<html>");
+				htmlBuilder.AppendLine("<head>");
+				htmlBuilder.AppendLine("<meta charset=\"utf-8\" />");
+				htmlBuilder.AppendLine("<title>Converted Excel Document</title>");
+				htmlBuilder.AppendLine("<style>");
+				htmlBuilder.AppendLine("  body { font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; color: #334155; padding: 20px; max-width: 1200px; margin: 0 auto; }");
+				htmlBuilder.AppendLine("  h2 { color: #0f172a; font-size: 1.5rem; font-weight: 600; margin-top: 24px; margin-bottom: 12px; }");
+				htmlBuilder.AppendLine("  h3 { color: #1e293b; font-size: 1.2rem; font-weight: 600; margin-top: 20px; margin-bottom: 8px; }");
+				htmlBuilder.AppendLine("  p { line-height: 1.6; margin-bottom: 16px; }");
+				htmlBuilder.AppendLine("  table { border-collapse: collapse; width: auto; margin: 24px auto; min-width: 60%; box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.06); border-radius: 4px; overflow: hidden; }");
+				htmlBuilder.AppendLine("  th, td { padding: 12px 16px; min-width: 60px; vertical-align: middle; font-size: 0.9rem; border-bottom: 1px solid #e2e8f0; text-align: left; }");
+				htmlBuilder.AppendLine("  th { background-color: #f8fafc; font-weight: 600; color: #334155; border-bottom: 2px solid #cbd5e1; }");
+				htmlBuilder.AppendLine("  tr:last-child td { border-bottom: none; }");
+				htmlBuilder.AppendLine("  tr:hover td { background-color: #f8fafc; }");
+				htmlBuilder.AppendLine("</style>");
+				htmlBuilder.AppendLine("</head>");
+				htmlBuilder.AppendLine("<body>");
 			}
-			else if (shape is HSSFShapeGroup group)
+
+			var renderedPicHashes = new HashSet<string>();
+
+			foreach (var sheet in sheets)
 			{
-				if (group.Children != null)
+				if (sheet.LastRowNum < 0)
 				{
-					foreach (var child in group.Children)
+					htmlBuilder.AppendLine("  <p><em>This sheet is empty.</em></p>");
+					continue;
+				}
+
+				var activeRows = new List<int>();
+				for (int r = 0; r <= sheet.LastRowNum; r++)
+				{
+					if (IsRowNeeded(sheet, r))
 					{
-						ExtractHSSFPictures(child, dict, workbook);
+						activeRows.Add(r);
+					}
+				}
+
+				if (activeRows.Count == 0)
+				{
+					htmlBuilder.AppendLine("  <p><em>This sheet is empty.</em></p>");
+					continue;
+				}
+
+				int minCol = sheet.MaxCols;
+				int maxCol = -1;
+				foreach (int r in activeRows)
+				{
+					if (!sheet.Rows.TryGetValue(r, out var rowDict)) continue;
+					foreach (var kvp in rowDict)
+					{
+						if (!string.IsNullOrWhiteSpace(kvp.Value?.Text))
+						{
+							if (kvp.Key < minCol) minCol = kvp.Key;
+							if (kvp.Key > maxCol) maxCol = kvp.Key;
+						}
+					}
+				}
+
+				if (minCol > maxCol)
+				{
+					htmlBuilder.AppendLine("  <p><em>This sheet is empty.</em></p>");
+					continue;
+				}
+
+				htmlBuilder.AppendLine("  <table>");
+				foreach (int r in activeRows)
+				{
+					sheet.Rows.TryGetValue(r, out var rowDict);
+					htmlBuilder.AppendLine("    <tr>");
+
+					int cellCount = 0;
+					CellModel singleCell = null;
+					int singleCellCol = -1;
+
+					if (rowDict != null)
+					{
+						for (int c = minCol; c <= maxCol; c++)
+						{
+							if (rowDict.TryGetValue(c, out var cell) && !string.IsNullOrWhiteSpace(cell?.Text))
+							{
+								cellCount++;
+								singleCell = cell;
+								singleCellCol = c;
+							}
+						}
+					}
+
+					bool isSingleCellMerged = false;
+					if (cellCount == 1 && singleCell != null)
+					{
+						foreach (var region in sheet.MergedRegions)
+						{
+							if (region.IsInRange(r, singleCellCol))
+							{
+								isSingleCellMerged = true;
+								break;
+							}
+						}
+					}
+
+					if (cellCount == 1 && singleCell != null && !isSingleCellMerged)
+					{
+						for (int c = minCol; c < singleCellCol; c++)
+						{
+							htmlBuilder.AppendLine("      <td></td>");
+						}
+
+						string encodedText = SafeHtmlEncode(singleCell.Text);
+						int colSpan = maxCol - singleCellCol + 1;
+						string spans = colSpan > 1 ? $" colspan=\"{colSpan}\"" : "";
+						string styleAttr = BuildCellStyleAttribute(singleCell);
+						htmlBuilder.AppendLine($"      <td{spans}{styleAttr}>{encodedText}</td>");
+					}
+					else
+					{
+						for (int c = minCol; c <= maxCol; c++)
+						{
+							if (GetMergedCellInfo(sheet, activeRows, minCol, maxCol, r, c, out int rowSpan, out int colSpan, out bool isTopLeft))
+							{
+								if (!isTopLeft)
+								{
+									continue;
+								}
+							}
+
+							CellModel cell = null;
+							rowDict?.TryGetValue(c, out cell);
+							string encodedText = SafeHtmlEncode(cell?.Text ?? string.Empty);
+
+							string spans = "";
+							if (rowSpan > 1) spans += $" rowspan=\"{rowSpan}\"";
+							if (colSpan > 1) spans += $" colspan=\"{colSpan}\"";
+
+							string styleAttr = BuildCellStyleAttribute(cell);
+							htmlBuilder.AppendLine($"      <td{spans}{styleAttr}>{encodedText}</td>");
+						}
+					}
+
+					htmlBuilder.AppendLine("    </tr>");
+				}
+				htmlBuilder.AppendLine("  </table>");
+
+				if (sheet.Pictures.Count > 0)
+				{
+					foreach (var pic in sheet.Pictures.Values)
+					{
+						if (!renderedPicHashes.Contains(pic.RawHash))
+						{
+							string base64 = System.Convert.ToBase64String(pic.Data);
+							htmlBuilder.AppendLine("  <div style=\"text-align: center; margin: 24px 0;\">");
+							htmlBuilder.AppendLine($"    <img src=\"data:{pic.Mime};base64,{base64}\" style=\"max-width: 100%; height: auto; display: inline-block;\" />");
+							htmlBuilder.AppendLine("  </div>");
+							renderedPicHashes.Add(pic.RawHash);
+						}
 					}
 				}
 			}
-		}
 
-		private void ExtractXSSFPictures(IShape shape, Dictionary<string, (byte[] Data, string Mime, string RawHash)> dict)
-		{
-			if (shape is XSSFPicture picture)
+			if (_includeHtmlWrapper)
 			{
-				var anchor = picture.ClientAnchor;
-				if (anchor != null)
-				{
-					int r = anchor.Row1;
-					int c = anchor.Col1;
-					byte[] rawBytes = picture.PictureData.Data;
-					var processed = ProcessPictureData(rawBytes, picture.PictureData.PictureType);
-					string rawHash = GetPictureHash(rawBytes);
-					dict[$"{r}_{c}"] = (processed.Data, processed.Mime, rawHash);
-				}
+				htmlBuilder.AppendLine("</body>");
+				htmlBuilder.AppendLine("</html>");
 			}
+
+			return htmlBuilder.ToString();
 		}
 
-		private int GetChartShapeIndex(HSSFShape shape)
+		private static bool IsCellInvisible(CellModel cell)
 		{
-			var patriarch = shape.Patriarch;
-			if (patriarch == null) return -1;
+			if (cell == null || string.IsNullOrWhiteSpace(cell.Text)) return true;
 
-			var shapes = patriarch.GetShapes();
-			int index = 0;
-			if (FindChartShapeIndexRecursive(shapes, shape, ref index))
+			if (!string.IsNullOrEmpty(cell.FontColor) &&
+				cell.FontColor.Equals("#FFFFFF", StringComparison.OrdinalIgnoreCase))
 			{
-				return index;
-			}
-			return -1;
-		}
-
-		private bool FindChartShapeIndexRecursive(IList<HSSFShape> shapes, HSSFShape target, ref int index)
-		{
-			if (shapes == null) return false;
-			foreach (var s in shapes)
-			{
-				if (s == target)
+				if (string.IsNullOrEmpty(cell.BackgroundColor) ||
+					cell.BackgroundColor.Equals("#FFFFFF", StringComparison.OrdinalIgnoreCase))
 				{
 					return true;
 				}
-				if (s is HSSFSimpleShape simple && simple.ShapeType == 201)
+			}
+
+			return false;
+		}
+
+		private static bool IsRowNeeded(SheetModel sheet, int rowIdx)
+		{
+			if (sheet.Rows.TryGetValue(rowIdx, out var rowDict))
+			{
+				foreach (var cell in rowDict.Values)
 				{
-					index++;
-				}
-				else if (s is HSSFShapeGroup group)
-				{
-					if (FindChartShapeIndexRecursive(group.Children, target, ref index))
+					if (!IsCellInvisible(cell))
 					{
 						return true;
 					}
 				}
 			}
+
+			foreach (var region in sheet.MergedRegions)
+			{
+				if (rowIdx >= region.FirstRow && rowIdx <= region.LastRow)
+				{
+					if (sheet.Rows.TryGetValue(region.FirstRow, out var topRow) &&
+						topRow.TryGetValue(region.FirstColumn, out var topLeftCell) &&
+						!IsCellInvisible(topLeftCell))
+					{
+						return true;
+					}
+				}
+			}
+
 			return false;
 		}
 
-		private string GetExtensionFromType(PictureType type)
-		{
-			switch (type)
-			{
-				case PictureType.EMF: return "emf";
-				case PictureType.WMF: return "wmf";
-				case PictureType.PICT: return "pict";
-				case PictureType.JPEG: return "jpeg";
-				case PictureType.PNG: return "png";
-				case PictureType.BMP: return "bmp";
-				default: return "png";
-			}
-		}
-
-		private bool GetMergedCellInfo(ISheet sheet, List<int> activeRows, int minCol, int maxCol, int rowIdx, int colIdx, out int rowSpan, out int colSpan, out bool isTopLeft)
+		private static bool GetMergedCellInfo(
+			SheetModel sheet,
+			List<int> activeRows,
+			int minCol,
+			int maxCol,
+			int rowIdx,
+			int colIdx,
+			out int rowSpan,
+			out int colSpan,
+			out bool isTopLeft)
 		{
 			rowSpan = 1;
 			colSpan = 1;
 			isTopLeft = true;
 
-			int numMerged = sheet.NumMergedRegions;
-			for (int i = 0; i < numMerged; i++)
+			foreach (var region in sheet.MergedRegions)
 			{
-				var region = sheet.GetMergedRegion(i);
 				if (region.IsInRange(rowIdx, colIdx))
 				{
-					// Calculate rowspan based on active rows in range
 					int countActive = 0;
 					foreach (int ar in activeRows)
 					{
@@ -620,7 +1050,7 @@ namespace DocumentConverter.Converters
 							countActive++;
 						}
 					}
-					rowSpan = countActive;
+					rowSpan = Math.Max(1, countActive);
 
 					int firstCol = Math.Max(region.FirstColumn, minCol);
 					int lastCol = Math.Min(region.LastColumn, maxCol);
@@ -634,192 +1064,92 @@ namespace DocumentConverter.Converters
 			return false;
 		}
 
-		private string GetCellBackgroundColor(ICell cell)
+		private static string BuildCellStyleAttribute(CellModel cell)
 		{
-			if (cell == null || cell.CellStyle == null || cell.CellStyle.FillPattern == FillPattern.NoFill)
-				return null;
+			if (cell == null) return string.Empty;
 
-			var style = cell.CellStyle;
-
-			if (cell.Sheet.Workbook is HSSFWorkbook hssfWorkbook)
+			var styles = new List<string>();
+			if (!string.IsNullOrEmpty(cell.BackgroundColor))
 			{
-				short colorIdx = style.FillForegroundColor;
-				HSSFPalette palette = hssfWorkbook.GetCustomPalette();
-				HSSFColor color = palette.GetColor(colorIdx);
-				if (color != null && colorIdx != 64) // 64 is automatic/default
-				{
-					byte[] rgb = color.GetTriplet();
-					return $"background-color: #{rgb[0]:X2}{rgb[1]:X2}{rgb[2]:X2};";
-				}
+				styles.Add($"background-color: {cell.BackgroundColor};");
 			}
-			else if (cell.Sheet.Workbook is XSSFWorkbook xssfWorkbook)
-			{
-				var xssfStyle = style as XSSFCellStyle;
-				var color = xssfStyle?.FillForegroundColorColor as XSSFColor;
-				if (color != null && !color.IsAuto)
-				{
-					byte[] rgb = color.RGB;
-					if (rgb != null && rgb.Length >= 3)
-					{
-						if (rgb.Length == 4)
-							return $"background-color: #{rgb[1]:X2}{rgb[2]:X2}{rgb[3]:X2};";
-						return $"background-color: #{rgb[0]:X2}{rgb[1]:X2}{rgb[2]:X2};";
-					}
-				}
-			}
+			if (cell.IsBold) styles.Add("font-weight: bold;");
+			if (cell.IsItalic) styles.Add("font-style: italic;");
+			if (cell.IsUnderline) styles.Add("text-decoration: underline;");
+			if (cell.FontSize > 0) styles.Add($"font-size: {cell.FontSize.ToString(CultureInfo.InvariantCulture)}pt;");
+			if (!string.IsNullOrEmpty(cell.FontFamily)) styles.Add($"font-family: '{SafeHtmlEncode(cell.FontFamily)}', sans-serif;");
+			if (!string.IsNullOrEmpty(cell.FontColor)) styles.Add($"color: {cell.FontColor};");
+			if (!string.IsNullOrEmpty(cell.Alignment)) styles.Add(cell.Alignment);
 
-			return null;
+			return styles.Count > 0 ? $" style=\"{string.Join(" ", styles)}\"" : string.Empty;
 		}
 
-		private string GetCellFontStyle(ICell cell)
+		private static string GetPictureHash(byte[] rawBytes)
 		{
-			if (cell == null || cell.CellStyle == null)
-				return null;
-
-			var style = cell.CellStyle;
-			var font = cell.Sheet.Workbook.GetFontAt(style.FontIndex);
-			if (font == null)
-				return null;
-
-			List<string> styles = new List<string>();
-			if (font.IsBold) styles.Add("font-weight: bold;");
-			if (font.IsItalic) styles.Add("font-style: italic;");
-			if (font.Underline != FontUnderlineType.None) styles.Add("text-decoration: underline;");
-			if (font.FontHeightInPoints > 0) styles.Add($"font-size: {font.FontHeightInPoints}pt;");
-			if (!string.IsNullOrEmpty(font.FontName)) styles.Add($"font-family: '{font.FontName}', sans-serif;");
-
-			string fontColor = GetFontColor(font, cell.Sheet.Workbook);
-			if (!string.IsNullOrEmpty(fontColor)) styles.Add($"color: {fontColor};");
-
-			return styles.Count > 0 ? string.Join(" ", styles) : null;
-		}
-
-		private string GetFontColor(IFont font, IWorkbook workbook)
-		{
-			if (font is HSSFFont hssfFont)
+			using (var sha = SHA256.Create())
 			{
-				short colorIdx = hssfFont.Color;
-				HSSFWorkbook hssfWorkbook = workbook as HSSFWorkbook;
-				if (hssfWorkbook != null && colorIdx != 32767) // 32767 is normal/automatic
-				{
-					HSSFPalette palette = hssfWorkbook.GetCustomPalette();
-					HSSFColor color = palette.GetColor(colorIdx);
-					if (color != null)
-					{
-						byte[] rgb = color.GetTriplet();
-						return $"#{rgb[0]:X2}{rgb[1]:X2}{rgb[2]:X2}";
-					}
-				}
-			}
-			else if (font is XSSFFont xssfFont)
-			{
-				XSSFColor color = xssfFont.GetXSSFColor();
-				if (color != null && !color.IsAuto)
-				{
-					byte[] rgb = color.RGB;
-					if (rgb != null && rgb.Length >= 3)
-					{
-						if (rgb.Length == 4)
-							return $"#{rgb[1]:X2}{rgb[2]:X2}{rgb[3]:X2}";
-						return $"#{rgb[0]:X2}{rgb[1]:X2}{rgb[2]:X2}";
-					}
-				}
-			}
-			return null;
-		}
-
-		private string GetCellAlignment(ICell cell)
-		{
-			if (cell == null || cell.CellStyle == null)
-				return null;
-
-			switch (cell.CellStyle.Alignment)
-			{
-				case HorizontalAlignment.Center:
-					return "text-align: center;";
-				case HorizontalAlignment.Right:
-					return "text-align: right;";
-				case HorizontalAlignment.Justify:
-					return "text-align: justify;";
-				case HorizontalAlignment.Left:
-					return "text-align: left;";
-				default:
-					return null;
+				return System.Convert.ToBase64String(sha.ComputeHash(rawBytes));
 			}
 		}
 
-		private static byte[] CleanWorkbookStream(byte[] data)
+		private static bool TryParseMergeReference(string reference, out MergedRange range)
 		{
-			using (var msOutput = new MemoryStream())
+			range = null;
+			if (string.IsNullOrEmpty(reference)) return false;
+
+			string[] parts = reference.Split(':');
+			if (parts.Length != 2) return false;
+
+			if (TryParseCellReference(parts[0], out int r1, out int c1) &&
+				TryParseCellReference(parts[1], out int r2, out int c2))
 			{
-				int length = data.Length;
-				int offset = 0;
-				bool skipChartSubstream = false;
-				while (offset < length - 4)
+				range = new MergedRange
 				{
-					ushort code = BitConverter.ToUInt16(data, offset);
-					ushort len = BitConverter.ToUInt16(data, offset + 2);
-					if (offset + 4 + len > length)
-					{
-						break;
-					}
-
-					bool skip = false;
-
-					if (code == 0x0809) // BOF
-					{
-						if (len >= 6)
-						{
-							ushort type = BitConverter.ToUInt16(data, offset + 6);
-							if (type == 0x0020) // Chart BOF
-							{
-								skipChartSubstream = true;
-							}
-						}
-					}
-
-					if (skipChartSubstream)
-					{
-						skip = true;
-						if (code == 0x000A) // EOF of chart substream
-						{
-							skipChartSubstream = false;
-						}
-					}
-					else
-					{
-						// We do not skip drawings or other records, only chart substreams
-						skip = false;
-					}
-
-					if (!skip)
-					{
-						msOutput.Write(data, offset, 4 + len);
-					}
-					offset += 4 + len;
-				}
-				return msOutput.ToArray();
+					FirstRow = Math.Min(r1, r2),
+					LastRow = Math.Max(r1, r2),
+					FirstColumn = Math.Min(c1, c2),
+					LastColumn = Math.Max(c1, c2)
+				};
+				return true;
 			}
+
+			return false;
 		}
 
-		private static void CopyPoifsEntry(NPOI.POIFS.FileSystem.POIFSFileSystem source, NPOI.POIFS.FileSystem.POIFSFileSystem target, string name)
+		private static bool TryParseCellReference(string cellRef, out int rowIndex, out int colIndex)
 		{
-			try
+			rowIndex = 0;
+			colIndex = 0;
+			if (string.IsNullOrEmpty(cellRef)) return false;
+
+			int i = 0;
+			int col = 0;
+			while (i < cellRef.Length && char.IsLetter(cellRef[i]))
 			{
-				if (source.Root.HasEntry(name))
-				{
-					using (var stream = source.CreateDocumentInputStream(name))
-					{
-						byte[] buffer = new byte[stream.Length];
-						stream.Read(buffer, 0, buffer.Length);
-						target.CreateDocument(new MemoryStream(buffer), name);
-					}
-				}
+				col = (col * 26) + (char.ToUpperInvariant(cellRef[i]) - 'A' + 1);
+				i++;
 			}
-			catch
+
+			if (col <= 0 || i >= cellRef.Length) return false;
+
+			if (!int.TryParse(cellRef.Substring(i), NumberStyles.Integer, CultureInfo.InvariantCulture, out int row) || row <= 0)
 			{
-				// Ignore optional metadata stream errors
+				return false;
 			}
+
+			rowIndex = row - 1;
+			colIndex = col - 1;
+			return true;
+		}
+
+		private static string SafeHtmlEncode(string text)
+		{
+			if (string.IsNullOrEmpty(text)) return text;
+			return text.Replace("&", "&amp;")
+					   .Replace("<", "&lt;")
+					   .Replace(">", "&gt;")
+					   .Replace("\"", "&quot;")
+					   .Replace("'", "&#39;");
 		}
 	}
 }

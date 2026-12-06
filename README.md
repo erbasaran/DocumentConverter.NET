@@ -18,7 +18,7 @@ DocumentConverter is a powerful document converter library that supports HTML to
   - Preserves cell-relative image alignments in PDF and Excel (anchors images exactly inside their source table cells and auto-scales row heights to prevent overlapping content).
 - **⚡ Performance & Memory Optimized**:
   - Implements **Registry Pattern** for extensibility.
-  - **Cell Style Caching** for NPOI Excel sheets to prevent Excel style limit exhaustion.
+  - **Cell Style Caching** for OpenXML Excel sheets to prevent Excel style limit exhaustion.
   - Efficient **backtracking StringBuilder text-wrapping** for PDF generation.
 
 ---
@@ -97,11 +97,11 @@ if (bytesResult.IsSuccess)
 
 | Format | Document Type | Document ➔ HTML | HTML ➔ Document | Engine / Parser |
 | :---: | :---: | :---: | :---: | :---: |
-| **`.doc`** | Legacy Word (97-2003) |  | ❌ | NPOI / HWPF |
-| **`.docx`** | Modern Word (OpenXML) |  |  | NPOI / XWPF |
-| **`.xls`** | Legacy Excel (97-2003) |  | ❌ | NPOI / HSSF |
-| **`.xlsx`** | Modern Excel (OpenXML) |  |  | NPOI / XSSF |
-| **`.pdf`** | PDF Document |  |  | UglyToad.PdfPig / PDFsharp |
+| **`.doc`** | Legacy Word (97-2003) | ✔ | ❌ | b2xtranslator.doc / DocumentFormat.OpenXml |
+| **`.docx`** | Modern Word (OpenXML) | ✔ | ✔ | DocumentFormat.OpenXml |
+| **`.xls`** | Legacy Excel (97-2003) | ✔ | ❌ | ExcelDataReader |
+| **`.xlsx`** | Modern Excel (OpenXML) | ✔ | ✔ | DocumentFormat.OpenXml |
+| **`.pdf`** | PDF Document | ✔ | ✔ | PdfPig |
 
 ---
 

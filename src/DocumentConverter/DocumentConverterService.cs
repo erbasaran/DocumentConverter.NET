@@ -118,7 +118,7 @@ namespace DocumentConverter
 		/// </summary>
 		/// <param name="htmlContent">The HTML content string.</param>
 		/// <param name="targetExtension">The target file extension (e.g. ".docx", ".xlsx", ".pdf").</param>
-		/// <returns>A <see cref="Result{Byte[]}"/> containing the generated file bytes.</returns>
+		/// <returns>A <see cref="Result{T}"/> containing the generated file bytes.</returns>
 		public Result<byte[]> ConvertFromHtml(string htmlContent, string targetExtension)
 		{
 			if (string.IsNullOrEmpty(htmlContent))
